@@ -1,4 +1,5 @@
 import json
+from itertools import permutations
 from pathlib import Path
 import tempfile
 import unittest
@@ -90,6 +91,13 @@ class RoutingPolicyTest(unittest.TestCase):
         self.assertEqual(policy.select(Budget("new-pro-v2", "high"),
                                        {"new-lite-v1": EFFORTS, "new-pro-v2": EFFORTS}, "complex"),
                          ("new-lite-v1", "xhigh"))
+
+    def test_catalog_order_does_not_control_ties_between_wildcard_models(self):
+        first, second = "gpt-6.4-terra", "gpt-6.5-terra"
+        coordinator = Budget(SOL, "high")
+        for order in permutations((SOL, first, second, LUNA)):
+            with self.subTest(order=order):
+                self.assertEqual(self.policy.select(coordinator, dict.fromkeys(order, EFFORTS)), (first, "medium"))
 
 
 if __name__ == "__main__":

@@ -132,7 +132,8 @@ class RoutingPolicy:
                 position = self._position(model)
                 if position is not None and position[0] < parent[0]:
                     lower.append((-position[0], position[1], model))
-        lower.sort(key=lambda candidate: candidate[:2])
+        # Use the model ID to break ties between variants matched by one selector.
+        lower.sort()
         return [model for _, _, model in lower] + [coordinator.model]
 
     def select(self, coordinator, catalog, task_level="standard", model="default", effort=None, *,
