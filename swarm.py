@@ -80,7 +80,7 @@ TOOLS = {
     "swarm_policy": ("Read the optional service ceiling or preview routes for the active Codex coordinator.",
                      schema({"coordinator": COORDINATOR})),
     "swarm_inbox": ("Read a bounded page of board messages addressed to you, excluding routine run output.",
-                    schema({"since_seq": {"type": "integer", "minimum": 0},
+                    schema({"since_seq": SEQ, "through_seq": SEQ,
                             "limit": {"type": "integer", "minimum": 1, "maximum": 50}})),
     "swarm_report": ("Submit authenticated evidence. Ready without a SHA checkpoints scoped changes; pass/rework requires the exact review SHA.",
                      schema({"plan_id": STR, "task_id": STR, "revision": STR,
@@ -361,53 +361,54 @@ class Service:
     def resume(self, args):
         worker, plan, task = self.task_target(args)
         budget = self.coordinator_budget(args)
+        if worker:
+            return self.resume_member(worker, args, budget)
+        if self.orchestrator is None:
+            raise ValueError("plan service unavailable")
+        tasks = self.orchestrator.summary(plan, compact=True)["tasks"]
+        detail = next((item for item in tasks if item["id"] == task), None)
+        if detail is None or detail["status"] != "blocked":
+            raise ValueError("only a blocked task can start another attempt")
+        explicit = [args.get(prefix + "model", "default") for prefix in ("", "verifier_")
+                    if detail[prefix + "backend"] == "codex"]
+        models = self.codex_models(budget, explicit) if explicit else None
+        routing = {}
+        level = detail.get("task_level", "standard")
+        for prefix in ("", "verifier_"):
+            backend = detail[prefix + "backend"]
+            model = args.get(prefix + "model", "default" if backend == "codex" else detail[prefix + "model"])
+            model, effort = self.route(backend, model, args.get(prefix + "reasoning_effort"), level,
+                                       args.get(prefix + "model_tier", "auto"), budget if explicit else None, models)
+            routing[prefix + "model"] = model
+            if effort is not None:
+                routing[prefix + "reasoning_effort"] = effort
         with self.lock:
-            if worker:
-                member = next((item for item in self.engine.members() if item["name"] == worker), None)
-                if member is None or member["backend"] != "codex":
-                    raise ValueError("resume by member requires an existing Codex member")
-                if any(key.startswith("verifier_") for key in args):
-                    raise ValueError("provide model settings directly for a named member")
-                level = "standard"
-                if self.orchestrator and (owner := self.orchestrator.task_for_actor(worker)):
-                    self.orchestrator.validate_resume_member(worker)
-                    tasks = self.orchestrator.summary(owner[0])["tasks"]
-                    detail = next(item for item in tasks if item["id"] == owner[1])
-                    if detail["status"] not in ("blocked", "implementing", "verifying", "needs_reverify"):
-                        raise ValueError("the task is not resumable")
-                    if worker not in (detail["worker"], detail["verifier"]):
-                        raise ValueError("member belongs to an earlier attempt or review")
-                    level = detail.get("task_level", level)
-                model = args.get("model", "default")
-                models = self.codex_models(budget, (model,))
-                model, effort = self.route("codex", model, args.get("reasoning_effort"), level,
-                                           args.get("model_tier", "auto"), budget, models)
-                result = self.engine.resume(worker, model, effort, self.budget_record(budget))
-                if self.orchestrator:
-                    self.orchestrator.resume_member(worker)
-                    self.publish_plan_events()
-                return result
-            if self.orchestrator is None:
-                raise ValueError("plan service unavailable")
-            tasks = self.orchestrator.summary(plan)["tasks"]
-            detail = next((item for item in tasks if item["id"] == task), None)
-            if detail is None or detail["status"] != "blocked":
-                raise ValueError("only a blocked task can start another attempt")
-            explicit = [args.get(prefix + "model", "default") for prefix in ("", "verifier_")
-                        if detail[prefix + "backend"] == "codex"]
-            models = self.codex_models(budget, explicit) if explicit else None
-            routing = {}
-            level = detail.get("task_level", "standard")
-            for prefix in ("", "verifier_"):
-                backend = detail[prefix + "backend"]
-                model = args.get(prefix + "model", "default" if backend == "codex" else detail[prefix + "model"])
-                model, effort = self.route(backend, model, args.get(prefix + "reasoning_effort"), level,
-                                           args.get(prefix + "model_tier", "auto"), budget if explicit else None, models)
-                routing[prefix + "model"] = model
-                if effort is not None:
-                    routing[prefix + "reasoning_effort"] = effort
-            result = self.orchestrator.retry_task(plan, task, routing, self.budget_record(budget) if explicit else None)
+            result = self.orchestrator.retry_task(plan, task, routing, self.budget_record(budget) if explicit else None,
+                                                  expected_attempt=detail["attempt"])
             self.publish_plan_events()
+            return result
+
+    def resume_member(self, worker, args, budget):
+        member = next((item for item in self.engine.members() if item["name"] == worker), None)
+        if member is None or member["backend"] != "codex":
+            raise ValueError("resume by member requires an existing Codex member")
+        if any(key.startswith("verifier_") for key in args):
+            raise ValueError("provide model settings directly for a named member")
+        model = args.get("model", "default")
+        models = self.codex_models(budget, (model,))
+        with self.lock:
+            level = "standard"
+            if self.orchestrator and (owner := self.orchestrator.task_for_actor(worker)):
+                self.orchestrator.validate_resume_member(worker)
+                tasks = self.orchestrator.summary(owner[0], compact=True)["tasks"]
+                detail = next(item for item in tasks if item["id"] == owner[1])
+                level = detail.get("task_level", level)
+            model, effort = self.route("codex", model, args.get("reasoning_effort"), level,
+                                       args.get("model_tier", "auto"), budget, models)
+            result = self.engine.resume(worker, model, effort, self.budget_record(budget))
+            if self.orchestrator:
+                self.orchestrator.resume_member(worker)
+                self.publish_plan_events()
             return result
 
     def preview_policy(self, args):
@@ -553,7 +554,8 @@ class Service:
                     return self.orchestrator.summary(args["plan_id"], compact=args.get("compact", False))
                 return self.orchestrator.plans()
             if name == "swarm_inbox":
-                return self.engine.inbox(actor, args.get("since_seq", 0), args.get("limit", 20))
+                return self.engine.inbox(actor, args.get("since_seq", 0), args.get("limit", 20),
+                                         through_seq=args.get("through_seq"))
             if name == "swarm_report":
                 revision = args.get("revision")
                 if not revision and args["verdict"] == "ready":

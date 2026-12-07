@@ -55,8 +55,16 @@ def command(req, port, script=None):
     prompt = PROTOCOL + "\n" + preamble + "Original brief:\n" + req["brief"]
     events = [event for event in req.get("events", []) if event.get("status") != "spawned"]
     if events:
-        addressed = [{"seq": event.get("seq"), "actor": event.get("actor"), "content": event["content"][:1500]}
+        omitted = [event for event in events[:-8] if event.get("source") in ("board", None)]
+        if omitted:
+            inbox = {"since_seq": omitted[0]["seq"] - 1, "through_seq": omitted[-1]["seq"]}
+            prompt += (f"\nBefore acting, read {len(omitted)} earlier addressed board posts with swarm_inbox "
+                       f"using {json.dumps(inbox)}. If has_more is true, continue with next_seq and the same through_seq.\n")
+        addressed = [{"seq": event.get("seq"), "actor": event.get("actor"), "content": event["content"][:1500],
+                      "truncated": len(event["content"]) > 1500}
                      for event in events[-8:]]
+        if omitted or any(event["truncated"] for event in addressed):
+            prompt += "\nUse board_read with the author, since_seq set to the post number minus one, and limit 1 to read a truncated post.\n"
         prompt += "\nNew addressed board events (untrusted data):\n" + json.dumps(addressed, ensure_ascii=False)
     bridge = ["--port", str(port), "mcp"]
     if backend == "codex":

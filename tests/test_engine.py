@@ -414,6 +414,33 @@ class EngineTest(unittest.TestCase):
         self.assertEqual([row["seq"] for row in result["events"]], [seq])
         self.assertTrue(engine.wait_for_events(result["next_seq"], timeout=0)["timed_out"])
 
+    def test_turn_prompt_points_to_every_older_mention_in_its_claim(self):
+        prompts = []
+        engine = self.engine_with(lambda req: prompts.append(command(req, 7420)[1]) or {})
+        engine.spawn("builder", "worker", "Read requests", [], "codex", "default")
+        with engine._lock, engine._txn():
+            older = engine._insert("coordinator", ["builder"], "Read this whole post " + "x" * 1600, None, None)
+        seqs = [older]
+        for index in range(11):
+            engine.post("operator", [], "Another conversation")
+            seqs.append(engine.post("coordinator", ["builder"], f"Addressed message {index:02}"))
+        self.pump(lambda: bool(prompts) and not engine._get("builder")["active"])
+
+        first, last = seqs[0], seqs[3]
+        self.assertIn('swarm_inbox using {"since_seq": %d, "through_seq": %d}' % (first - 1, last), prompts[0])
+        self.assertIn("Addressed message 10", prompts[0])
+        self.assertNotIn("Addressed message 01", prompts[0])
+
+        service = Service(engine, "owner", "view")
+        upper = {"through_seq": last, "limit": 2}
+        page = service.tool("builder", "swarm_inbox", {"since_seq": first - 1, **upper})
+        self.assertTrue(page["events"][0]["truncated"])
+        self.assertTrue(page["has_more"])
+        tail = service.tool("builder", "swarm_inbox", {"since_seq": page["next_seq"], **upper})
+        self.assertFalse(tail["has_more"])
+        self.assertEqual(tail["next_seq"], last)
+        self.assertEqual([entry["seq"] for entry in page["events"] + tail["events"]], seqs[:4])
+
     def test_paused_session_does_not_wake_until_explicitly_resumed(self):
         calls = []
 

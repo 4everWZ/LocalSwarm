@@ -201,6 +201,24 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(self.task("second")["attempt"], 1)
         self.assertEqual(len(self.eng.members()), 1)
 
+    def test_failed_dispatch_stops_at_attempt_limit_and_legacy_block_can_retry(self):
+        self.orch.create("p", [item("first", attempts=2)])
+        with patch.object(self.eng, "spawn", side_effect=OSError("Worktree unavailable")) as spawn:
+            for _ in range(12):
+                self.orch.tick()
+        task = self.task("first")
+        self.assertEqual(spawn.call_count, 2)
+        self.assertEqual((task["status"], task["attempt"], task["evidence"]), ("blocked", 2, "Worktree unavailable"))
+        with self.orch._transaction():
+            self.orch._db.execute("UPDATE tasks SET blocked_from='pending' WHERE plan_id='p' AND id='first'")
+        self.assertEqual(self.orch.tick(), [])
+        self.assertEqual(self.task("first")["status"], "blocked")
+        with self.assertRaisesRegex(ValueError, "attempt changed"):
+            self.orch.retry_task("p", "first", {}, None, expected_attempt=1)
+        self.orch.retry_task("p", "first", {}, None, expected_attempt=2)
+        self.pump(lambda: self.task("first")["status"] == "passed")
+        self.assertEqual(self.task("first")["attempt"], 3)
+
     def test_independent_tasks_schedule_in_deterministic_order(self):
         self.orch.create("p", [item("z"), item("a")])
         changes = self.orch.tick()
@@ -361,6 +379,54 @@ class OrchestratorTest(unittest.TestCase):
         self.pump(lambda: self.task("first")["status"] == "passed")
         self.assertEqual(self.task("first")["revision"], candidate)
         self.assertEqual(self.orch._db.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+
+    def test_return_to_candidate_base_replaces_canceled_verifier_after_restart(self):
+        self.orch.create("p", [item("first")])
+        self.pump(lambda: self.task("first")["status"] == "passed")
+        original = self.task("first")
+        target_branch = git(self.repo, "branch", "--show-current")
+        git(self.repo, "branch", "alternate-target")
+        git(self.repo, "commit", "--allow-empty", "-m", "Advance the target")
+        self.orch.tick()
+        self.orch.tick()
+        queued = self.task("first")
+        self.assertEqual(queued["status"], "verifying", queued)
+        self.assertEqual(self.eng.member_summary([queued["verifier"]])[0]["status"], "queued")
+
+        git(self.repo, "switch", "alternate-target")
+        git(self.repo, "commit", "--allow-empty", "-m", "Advance the alternate target")
+        self.orch.tick()
+        self.assertTrue(self.eng.is_cancelled(queued["verifier"]))
+        self.assertEqual(self.task("first")["status"], "needs_reverify")
+        git(self.repo, "switch", target_branch)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), queued["candidate_base"])
+
+        with patch.object(self.orch.integration, "prepare", side_effect=AssertionError("already pinned")):
+            with patch.object(self.eng, "spawn", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.orch.tick()
+        replacement = self.task("first")["verifier"]
+        self.assertNotEqual(replacement, queued["verifier"])
+        self.assertNotIn(replacement, [member["name"] for member in self.eng.members()])
+        self.orch.close()
+        self.eng.close()
+        self.eng = Engine(self.root / "eng.sqlite", self.repo, self.runner)
+        self.orch = Orchestrator(self.root / "plan.sqlite", self.eng)
+
+        with patch.object(self.orch.integration, "prepare", side_effect=AssertionError("already pinned")):
+            self.pump(lambda: self.task("first")["status"] == "passed")
+        final = self.task("first")
+        self.assertEqual((final["verifier"], final["revision"], final["source_revision"], final["attempt"]),
+                         (replacement, queued["revision"], original["revision"], 1))
+        self.assertEqual(self.orch.task_for_actor(queued["verifier"]), ("p", "first"))
+        self.assertTrue(self.eng.is_cancelled(queued["verifier"]))
+        self.assertEqual(self.seen, [("first", "implementation", 1), ("first", "verifier", 1),
+                                     ("first", "verifier", 1)])
+        history = self.orch.review_history("p", "first")["reports"]
+        self.assertIn((original["verifier"], original["revision"], "pass"),
+                      [(report["actor"], report["revision"], report["verdict"]) for report in history])
+        self.orch.merge(final["worker"], final["revision"], final["candidate_base"])
+        self.assertTrue(self.task("first")["integrated"])
 
     def test_amendment_replays_and_cancel_blocks_dependency(self):
         self.orch.create("p", [item("first")])

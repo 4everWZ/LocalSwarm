@@ -451,17 +451,22 @@ class Engine:
                 self._event_ready.wait(min(remaining, .25))
         return {"events": [], "next_seq": since_seq, "has_more": False, "timed_out": True}
 
-    def inbox(self, name, since_seq=0, limit=20):
+    def inbox(self, name, since_seq=0, limit=20, *, through_seq=None):
         with self._lock:
-            rows = self._db.execute("""SELECT e.* FROM events e WHERE e.seq>? AND e.source='board' AND e.actor<>?
+            latest = self.latest_seq()
+            through = latest if through_seq is None else min(through_seq, latest)
+            rows = self._db.execute("""SELECT e.* FROM events e
+                WHERE e.seq>? AND e.seq<=? AND e.actor<>?
+                AND (e.source='board' OR (e.source IS NULL AND e.status IS NOT 'spawned'))
                 AND EXISTS (SELECT 1 FROM json_each(e.mentions) WHERE value=?)
-                ORDER BY e.seq LIMIT ?""", (since_seq, name, name, limit + 1)).fetchall()
+                ORDER BY e.seq LIMIT ?""", (since_seq, through, name, name, limit + 1)).fetchall()
             events = [self._event(row) for row in rows[:limit]]
             for event in events:
-                event["content"] = event["content"][:1500]
+                if len(event["content"]) > 1500:
+                    event["content"] = event["content"][:1500]
+                    event["truncated"] = True
             has_more = len(rows) > limit
-            latest = self._db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
-            return {"events": events, "next_seq": events[-1]["seq"] if has_more else max(since_seq, latest),
+            return {"events": events, "next_seq": events[-1]["seq"] if has_more else max(since_seq, through),
                     "has_more": has_more}
 
     def members(self):

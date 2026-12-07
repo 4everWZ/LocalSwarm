@@ -1,6 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 
 from budget import Budget, EFFORTS
@@ -28,6 +30,44 @@ def init_repo(path):
                     "commit", "--allow-empty", "-qm", "initial"], check=True)
 
 class BudgetTest(unittest.TestCase):
+    def test_resume_catalog_refresh_allows_board_posts_and_rechecks_cancellation(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowCatalog(FixtureCatalog):
+            def models(self, required=()):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test catalog was not released")
+                return super().models(required)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            init_repo(directory)
+            engine = Engine(root / "board.db", root, lambda req: {"status": "paused"})
+            service = Service(engine, "owner", "board", backends=("codex",), catalog=SlowCatalog())
+            try:
+                engine.spawn("reader", "worker", "Read docs", [], "codex", TERRA)
+                engine.tick()
+                engine._active["reader"][1].result(timeout=3)
+                engine.tick()
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    recovery = pool.submit(service.tool, "coordinator", "swarm_resume",
+                                           {"worker_name": "reader", "coordinator": SOL})
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        notice = pool.submit(service.tool, "coordinator", "board_post", {"content": "Continue coordination"})
+                        seq = notice.result(timeout=1)
+                        self.assertEqual(engine.read(seq - 1)[0]["content"], "Continue coordination")
+                        pool.submit(service.tool, "coordinator", "swarm_cancel", {"worker_name": "reader"}).result(timeout=1)
+                    finally:
+                        release.set()
+                    with self.assertRaises(ValueError):
+                        recovery.result(timeout=2)
+                self.assertTrue(engine.is_cancelled("reader"))
+                self.assertEqual(engine.tick()["launched"], [])
+            finally:
+                engine.close()
+
     def test_budget_persists_and_cross_plan_posts_skip_coordinator_context(self):
         with tempfile.TemporaryDirectory() as path:
             root = Path(path)

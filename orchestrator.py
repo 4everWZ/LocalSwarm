@@ -66,6 +66,7 @@ class Orchestrator:
                                "cancel_complete": "INTEGER NOT NULL DEFAULT 0",
                                "blocked_at": "INTEGER"})
         self._migrate("amendments", {"response": "TEXT"})
+        self._migrate("candidates", {"previous_actors": "TEXT NOT NULL DEFAULT '[]'"})
         # Existing plans predate explicit plan membership on members.
         self._associate_legacy_members()
         self._clean_candidate_scratch()
@@ -83,8 +84,9 @@ class Orchestrator:
             for attempt in range(1, row["attempt"] + 1):
                 for name in self._names(row["plan_id"], row["id"], attempt):
                     mapping[name] = row["plan_id"]
-        for row in self._db.execute("SELECT plan_id,actor FROM candidates WHERE actor IS NOT NULL"):
-            mapping[row["actor"]] = row["plan_id"]
+        for row in self._db.execute("SELECT plan_id,actor,previous_actors FROM candidates WHERE actor IS NOT NULL"):
+            for actor in (row["actor"], *json.loads(row["previous_actors"])):
+                mapping[actor] = row["plan_id"]
         if mapping:
             self.engine.associate_members(mapping)
         self.engine.associate_legacy_plans({row["plan_id"] for row in rows},
@@ -302,13 +304,15 @@ class Orchestrator:
             self._stop_canceled(r, self._member_map())
             return self.summary(plan_id)
 
-    def retry_task(self, plan_id, task_id, routing, coordinator):
+    def retry_task(self, plan_id, task_id, routing, coordinator, *, expected_attempt=None):
         with self.git_view(), self._transaction():
             _, spec, rows = self._plan(plan_id)
             r = rows.get(task_id)
             if not r or r["status"] != "blocked":
                 raise ValueError("only a blocked task can start a new attempt")
-            if r["blocked_from"] == "pending":
+            if expected_attempt is not None and r["attempt"] != expected_attempt:
+                raise ValueError("task attempt changed while preparing recovery")
+            if self._prerequisite_block(r):
                 raise ValueError("resolve the prerequisite first")
             if r["attempt"] >= 5:
                 raise ValueError("task has reached the maximum of five attempts")
@@ -350,7 +354,10 @@ class Orchestrator:
     def _recover_blocked(self, row, t, rows):
         blocked_from = row["blocked_from"]
         if blocked_from == "pending":
-            if not any(rows[d]["status"] in ("blocked", "canceled") for d in t["dependencies"]):
+            if not self._prerequisite_block(row):
+                # Older versions recorded a failed spawn as a prerequisite block.
+                self._change(row, blocked_from="dispatch")
+            elif not any(rows[d]["status"] in ("blocked", "canceled") for d in t["dependencies"]):
                 self._change(row, status="pending", evidence=None, blocked_from=None, blocked_at=None)
         elif blocked_from in ("implementing", "verifying") and row["blocked_at"] is not None:
             actor = self._actors(row)[0 if blocked_from == "implementing" else 1]
@@ -359,6 +366,10 @@ class Orchestrator:
                 # shutdown happened before the plan transaction committed.
                 self.resume_member(actor)
                 row.update(status=blocked_from, blocked_from=None, blocked_at=None, evidence=None)
+
+    @staticmethod
+    def _prerequisite_block(row):
+        return row["blocked_from"] == "pending" and (row["evidence"] or "").startswith("Prerequisite blocked or canceled: ")
 
     @staticmethod
     def _names(plan_id, task_id, attempt):
@@ -381,7 +392,9 @@ class Orchestrator:
     def _locate_actor(self, name):
         if not name.startswith("plan-"):
             return None
-        row = self._db.execute("SELECT plan_id,task_id,attempt FROM candidates WHERE actor=?", (name,)).fetchone()
+        row = self._db.execute("""SELECT plan_id,task_id,attempt FROM candidates
+            WHERE actor=:name OR EXISTS (SELECT 1 FROM json_each(previous_actors) WHERE value=:name)
+        """, {"name": name}).fetchone()
         if row:
             return tuple(row) + ("verifier",)
         for row in self._db.execute("SELECT plan_id,id,attempt FROM tasks"):
@@ -572,7 +585,8 @@ class Orchestrator:
 
     def _retry(self, t, r, evidence):
         if r["attempt"] >= t["max_attempts"]:
-            self._change(r, status="blocked", evidence=evidence, blocked_from=r["status"])
+            origin = "dispatch" if r["status"] == "pending" else r["status"]
+            self._change(r, status="blocked", evidence=evidence, blocked_from=origin)
         else:
             self._new_attempt(r, evidence)
 
@@ -695,24 +709,33 @@ class Orchestrator:
                 INSERT OR IGNORE INTO candidates(plan_id,task_id,attempt,source,source_base,base,ref)
                 VALUES(?,?,?,?,?,?,?)
             """, (row["plan_id"], row["id"], row["attempt"], source, source_base, self._head, reference))
-            job = self._db.execute("SELECT * FROM candidates WHERE ref=?", (reference,)).fetchone()
-            verifier = job["actor"] or f"{self._names(row['plan_id'], row['id'], row['attempt'])[1]}-r{job['generation']}"
-            self._db.execute("UPDATE candidates SET actor=? WHERE generation=?", (verifier, job["generation"]))
+            job = dict(self._db.execute("SELECT * FROM candidates WHERE ref=?", (reference,)).fetchone())
+            task_verifier = self._names(row["plan_id"], row["id"], row["attempt"])[1]
+            if not job["actor"]:
+                initial_verifier = f"{task_verifier}-r{job['generation']}"
+                job["actor"] = initial_verifier
+                self._db.execute("UPDATE candidates SET actor=? WHERE generation=?", (initial_verifier, job["generation"]))
             self._change(row, source_revision=source, source_base=source_base, review_generation=job["generation"])
         if job["error"]:
             raise ValueError(job["error"])
-        try:
-            revision = self.integration.prepare(job, member)
-        except (RuntimeError, ValueError, OSError) as exc:
-            self._db.execute("UPDATE candidates SET error=? WHERE generation=?", (str(exc), job["generation"]))
-            raise
+        revision = job["revision"]
+        if revision is None:
+            try:
+                revision = self.integration.prepare(job, member)
+            except (RuntimeError, ValueError, OSError) as exc:
+                self._db.execute("UPDATE candidates SET error=? WHERE generation=?", (str(exc), job["generation"]))
+                raise
+        elif self.integration.pinned(reference) != revision:
+            raise ValueError("prepared candidate no longer matches its pinned revision")
         with self._transaction():
-            self._db.execute("UPDATE candidates SET revision=? WHERE generation=?", (revision, job["generation"]))
+            if job["revision"] is None:
+                self._db.execute("UPDATE candidates SET revision=? WHERE generation=?", (revision, job["generation"]))
             self._change(row, revision=revision)
         self.refresh_head()
         if self._head != job["base"]:
             # A successor job will run before spending any verifier budget.
             return
+        verifier = job["actor"]
         prior = self._db.execute("""
             SELECT verdict,evidence FROM reports WHERE plan_id=? AND id=? AND attempt=? AND actor=? AND revision=?
         """, (row["plan_id"], row["id"], row["attempt"], verifier, revision)).fetchone()
@@ -720,22 +743,33 @@ class Orchestrator:
             self._change(row, status="verification_reported", report_verdict=prior["verdict"],
                          report_evidence=prior["evidence"])
             return
-        self._spawn_verifier(plan, t, row, member["name"], verifier, members, pinned=job["base"])
+        if verifier in members and members[verifier]["cancelled"]:
+            # The pinned candidate is reusable, but a canceled actor cannot be revived.
+            previous = json.loads(job["previous_actors"])
+            previous.append(verifier)
+            prefix = task_verifier.removesuffix("-verifier")
+            job["actor"] = f"{prefix}-v{job['generation']}-{len(previous)}"
+            job["previous_actors"] = json.dumps(previous)
+            # Save the replacement before spawning so a restart adopts the same member.
+            self._db.execute("UPDATE candidates SET actor=?,previous_actors=? WHERE generation=?",
+                             (job["actor"], job["previous_actors"], job["generation"]))
+        self._spawn_verifier(plan, t, row, member["name"], job["actor"], members, candidate=job)
 
-    def _spawn_verifier(self, plan, t, row, worker, verifier, members, *, pinned=None):
+    def _spawn_verifier(self, plan, t, row, worker, verifier, members, *, candidate=None):
         revision = row["revision"]
         if verifier not in members:
             brief = self._brief(plan, t, row, True)
             backend, model = t["verifier_backend"], t["verifier_model"]
             effort, timeout = t.get("verifier_reasoning_effort"), t.get("timeout")
             coordinator = self._budget(plan, row) if backend == "codex" else None
-            if pinned:
-                brief += f"\nIntegration base: {pinned}. Original implementation: {row['source_revision']}."
+            if candidate:
+                brief += f"\nIntegration base: {candidate['base']}. Original implementation: {row['source_revision']}."
                 pin = {"pinned_revision": revision}
-                preceding = [actor for (actor,) in self._db.execute("""
+                preceding = list(reversed(json.loads(candidate["previous_actors"])))
+                preceding.extend(actor for (actor,) in self._db.execute("""
                     SELECT actor FROM candidates WHERE plan_id=? AND task_id=? AND attempt=?
                     AND generation<? AND actor IS NOT NULL ORDER BY generation DESC
-                """, (row["plan_id"], row["id"], row["attempt"], row["review_generation"]))]
+                """, (row["plan_id"], row["id"], row["attempt"], row["review_generation"])))
                 preceding.append(self._names(row["plan_id"], row["id"], row["attempt"])[1])
                 saved = next((members[name] for name in preceding if name in members), None)
                 if saved:
