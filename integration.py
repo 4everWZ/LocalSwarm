@@ -73,18 +73,22 @@ class Integration:
                     raise ValueError("another Git operation is in progress in the target checkout")
                 if self._git(self.repo, "status", "--porcelain"):
                     raise ValueError("target worktree is not clean")
-                self._git(self.repo, "read-tree", "-m", "-u", base, revision)
                 try:
+                    self._git(self.repo, "read-tree", "-m", "-u", base, revision)
                     transaction.stdin.write(b"commit\n")
                     transaction.stdin.flush()
                     if transaction.stdout.readline() != b"commit: ok\n":
                         raise RuntimeError("Git could not commit the approved fast-forward")
-                except (OSError, RuntimeError):
+                except (KeyboardInterrupt, OSError, RuntimeError):
                     with suppress(OSError):
                         transaction.stdin.close()
                     transaction.wait()
-                    if self._git(self.repo, "rev-parse", "HEAD").strip() == base:
-                        self._git(self.repo, "read-tree", "-m", "-u", revision, base)
+                    # Reverse only a fully applied candidate index on the unchanged base.
+                    # The two-tree operation refuses to overwrite intervening local edits.
+                    with suppress(OSError, RuntimeError):
+                        if self._git(self.repo, "rev-parse", "HEAD").strip() == base:
+                            self._git(self.repo, "diff", "--cached", "--quiet", revision, "--")
+                            self._git(self.repo, "read-tree", "-m", "-u", revision, base)
                     raise
             finally:
                 with suppress(OSError):

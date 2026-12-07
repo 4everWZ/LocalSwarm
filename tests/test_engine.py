@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from engine import Engine
+from integration import Integration
 from runner import command, parse_result, run_process
 from swarm import Service
 
@@ -177,6 +178,31 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), ancestor)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertEqual((self.repo / "allowed.txt").read_text(), "base")
+
+    def test_interrupted_merge_restores_candidate_index_before_ref_commit(self):
+        engine = self.engine_with(lambda req: {})
+        checkout = Path(self.spawn(engine)["repo_path"])
+        (checkout / "allowed.txt").write_text("candidate")
+        git(checkout, "add", "allowed.txt")
+        git(checkout, "commit", "-m", "Implement candidate")
+        review = engine.preview_merge("builder")
+        base, revision = review["base_revision"], review["revision"]
+        git_call = Integration._git
+
+        def interrupt_after_checkout(integration, path, *args):
+            result = git_call(integration, path, *args)
+            if args == ("read-tree", "-m", "-u", base, revision):
+                self.assertEqual((self.repo / "allowed.txt").read_text(), "candidate")
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(Integration, "_git", interrupt_after_checkout), self.assertRaises(KeyboardInterrupt):
+            engine.merge_candidate(review, revision, base)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), base)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "allowed.txt").read_text(), "base")
+        engine.merge_candidate(review, revision, base)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), revision)
 
     def test_verifier_pins_exact_worker_revision(self):
         e = self.engine_with(lambda req: {})
