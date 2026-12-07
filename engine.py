@@ -940,7 +940,7 @@ class Engine:
             blocker = self.integration_blocker(review["base_revision"])
             if blocker:
                 raise ValueError(blocker)
-            self._git(self.repo_path, "merge", "--ff-only", review["revision"])
+            Integration(self).fast_forward(review["base_revision"], review["revision"])
             plan_ids = (review["plan_id"],) if review.get("plan_id") else ()
             self.post("operator", [], f"Merged {review['worker']} at {review['revision']}", "merged", plan_ids=plan_ids)
             return review

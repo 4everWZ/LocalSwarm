@@ -153,6 +153,30 @@ class EngineTest(unittest.TestCase):
         review = engine.merge("builder", revision, base)
         self.assertEqual(review["revision"], revision)
         self.assertEqual((self.repo / "allowed.txt").read_text(), "updated")
+        self.assertEqual(git(self.repo, "rev-parse", "ORIG_HEAD"), base)
+
+    def test_merge_rejects_an_ancestor_checkout_selected_after_validation(self):
+        ancestor = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "branch", "other-target", ancestor)
+        git(self.repo, "commit", "--allow-empty", "-m", "Approved target base")
+        engine = self.engine_with(lambda req: {})
+        checkout = Path(self.spawn(engine)["repo_path"])
+        (checkout / "allowed.txt").write_text("candidate")
+        git(checkout, "add", "allowed.txt")
+        git(checkout, "commit", "-m", "Implement candidate")
+        review = engine.preview_merge("builder")
+        preflight = engine.integration_blocker
+
+        def switch_after_preflight(base):
+            self.assertIsNone(preflight(base))
+            git(self.repo, "switch", "other-target")
+
+        with patch.object(engine, "integration_blocker", side_effect=switch_after_preflight):
+            with self.assertRaisesRegex(ValueError, "target base changed"):
+                engine.merge_candidate(review, review["revision"], review["base_revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), ancestor)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "allowed.txt").read_text(), "base")
 
     def test_verifier_pins_exact_worker_revision(self):
         e = self.engine_with(lambda req: {})

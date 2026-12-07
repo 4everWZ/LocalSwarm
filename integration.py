@@ -1,8 +1,11 @@
 """Prepare and inspect detached, service-owned integration candidates."""
 from __future__ import annotations
 
+from contextlib import suppress
 import os
 from pathlib import Path
+import re
+import subprocess
 
 
 class Integration:
@@ -48,6 +51,44 @@ class Integration:
         _, paths = self.validate(base, revision, allowed_paths)
         stat = self._git(self.repo, "diff", "--no-ext-diff", "--stat", base, revision, "--").rstrip()
         return dict(worker=worker, base_revision=base, revision=revision, paths=paths, stat=stat)
+
+    def fast_forward(self, base, revision):
+        if any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) for sha in (base, revision)):
+            raise ValueError("fast-forward requires exact Git revisions")
+        self._ancestor(base, revision)
+        gitdir = Path(self._git(self.repo, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+        argv = ["git", "-C", str(self.repo), "-c", f"core.hooksPath={os.devnull}",
+                "update-ref", "-m", "LocalSwarm: fast-forward", "--stdin"]
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as transaction:
+            try:
+                # Prepare checks the approved old SHA and locks HEAD and its target
+                # branch before read-tree makes any changes to the local checkout.
+                transaction.stdin.write(f"start\nupdate HEAD {revision} {base}\nupdate ORIG_HEAD {base}\nprepare\n".encode("ascii"))
+                transaction.stdin.flush()
+                if transaction.stdout.readline() != b"start: ok\n" or transaction.stdout.readline() != b"prepare: ok\n":
+                    raise ValueError("target base changed or Git references are locked")
+                if any((gitdir / marker).exists() for marker in (
+                    "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer",
+                )):
+                    raise ValueError("another Git operation is in progress in the target checkout")
+                if self._git(self.repo, "status", "--porcelain"):
+                    raise ValueError("target worktree is not clean")
+                self._git(self.repo, "read-tree", "-m", "-u", base, revision)
+                try:
+                    transaction.stdin.write(b"commit\n")
+                    transaction.stdin.flush()
+                    if transaction.stdout.readline() != b"commit: ok\n":
+                        raise RuntimeError("Git could not commit the approved fast-forward")
+                except (OSError, RuntimeError):
+                    with suppress(OSError):
+                        transaction.stdin.close()
+                    transaction.wait()
+                    if self._git(self.repo, "rev-parse", "HEAD").strip() == base:
+                        self._git(self.repo, "read-tree", "-m", "-u", revision, base)
+                    raise
+            finally:
+                with suppress(OSError):
+                    transaction.stdin.close()  # EOF aborts an uncommitted ref transaction.
 
     def original(self, member, revision):
         if member["active"]:
