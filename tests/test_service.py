@@ -3,6 +3,7 @@ import json
 from http.cookiejar import CookieJar
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPCookieProcessor, ProxyHandler
 
@@ -225,6 +227,57 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("Post your completion summary with board_post and status done.", prompt)
         _, prompt = command({**req, "plan_id": "docs"}, 7420)
         self.assertNotIn("Post your completion summary with board_post and status done.", prompt)
+
+    @unittest.skipUnless(os.name == "nt", "native Windows MCP host")
+    def test_windows_mcp_survives_invalid_requests(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / "examples" / "codex" / "global-swarm-windows.py"
+        with tempfile.TemporaryDirectory() as name:
+            state = Path(name)
+            host = state / source.name
+            host.write_bytes(source.read_bytes())
+            (state / "global-settings.json").write_text(json.dumps({"previous_checkout": name}), encoding="utf-8")
+            requests = [
+                "{",
+                "[]",
+                '{"jsonrpc":"2.0","id":1}',
+                '{"jsonrpc":"2.0","id":2,"method":"initialize","params":null}',
+                '{"jsonrpc":"2.0","method":"notifications/initialized"}',
+                '{"jsonrpc":"2.0","id":3,"method":"ping"}',
+            ]
+            response = subprocess.run([sys.executable, str(host)], cwd=state,
+                                      env=os.environ | {"PYTHONPATH": str(root)},
+                                      input="\n".join(requests) + "\n", encoding="utf-8",
+                                      capture_output=True, check=True, timeout=5)
+            *invalid, ping = map(json.loads, response.stdout.splitlines())
+            self.assertEqual([r["id"] for r in invalid], [None, None, 1, 2])
+            self.assertEqual([r["error"] for r in invalid], [{"code": -32600, "message": "invalid request"}] * 4)
+            self.assertEqual(ping, {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+    @unittest.skipUnless(os.name == "nt", "native Windows launcher")
+    def test_windows_inherited_launcher_supports_external_git_metadata(self):
+        path = Path(__file__).resolve().parents[1] / "examples" / "codex" / "windows_launcher.py"
+        launch = runpy.run_path(str(path))["main"]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            checkout, common_git, linked = root / "checkout", root / "git metadata", root / "linked"
+            codex = root / "codex.exe"
+            codex.touch()
+            subprocess.run(["git", "init", "-q", "--separate-git-dir", str(common_git), str(checkout)], check=True)
+            subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Test", "-c",
+                            "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "initial"], check=True)
+            subprocess.run(["git", "-C", str(checkout), "worktree", "add", "-q", "--detach", str(linked)], check=True)
+            with patch.dict(os.environ, {"LOCALSWARM_CODEX_EXE": str(codex), "LOCALSWARM_WORKSPACE": "inherit"}):
+                for repo in (checkout, linked):
+                    with (self.subTest(repo=repo.name), patch("pathlib.Path.cwd", return_value=repo),
+                          patch.object(sys, "argv", [str(path), "codex", "-C", str(repo), "-s", "read-only", "exec"]),
+                          patch("subprocess.call", return_value=0) as start):
+                        self.assertEqual(launch(), 0)
+                        argv, = start.call_args.args
+                        self.assertEqual(argv[:3], [str(codex), "-C", str(repo)])
+                        profile = next(arg for arg in argv if arg.startswith("permissions.localswarm="))
+                        self.assertIn(f'{json.dumps(common_git.as_posix())} = "read"', profile)
+                        self.assertIn('":workspace_roots" = { "." = "read"', profile)
 
     @unittest.skipUnless(os.name == "nt", "native Windows provider shutdown")
     def test_windows_reaps_cli_that_stays_alive_after_completed_receipt(self):

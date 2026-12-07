@@ -31,7 +31,13 @@ def main():
         if prefix != "gitdir" or not separator or not gitdir:
             raise SystemExit("Expected a linked Git worktree")
         worktree_git = (worktree / gitdir).resolve(strict=True)
-        common_git = (worktree_git / (worktree_git / "commondir").read_text(encoding="utf-8").strip()).resolve(strict=True)
+        common_file = worktree_git / "commondir"
+        if common_file.is_file():
+            common_git = (worktree_git / common_file.read_text(encoding="utf-8").strip()).resolve(strict=True)
+        elif inherited and (worktree_git / "HEAD").is_file():
+            common_git = worktree_git
+        else:
+            raise SystemExit("Expected a linked Git worktree")
 
     # The CLI uses its own login and can reach the provider. Its worker commands
     # run in MXC with a separate filesystem and network policy.

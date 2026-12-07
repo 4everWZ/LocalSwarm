@@ -329,15 +329,26 @@ def stdio():
 
 
 def bridge(cwd, lease):
+    supported = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
     for line in sys.stdin:
-        req = json.loads(line)
-        if "id" not in req:
+        req = None
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
+                raise ValueError("invalid JSON-RPC request")
+            if "id" not in req:
+                continue
+            method, params = req["method"], req.get("params", {})
+            if method == "initialize":
+                version = params.get("protocolVersion")
+        except (ValueError, KeyError, AttributeError):
+            request_id = req.get("id") if isinstance(req, dict) else None
+            print(json.dumps({"jsonrpc": "2.0", "id": request_id,
+                              "error": {"code": -32600, "message": "invalid request"}}), flush=True)
             continue
-        method = req["method"]
+
         envelope = {"jsonrpc": "2.0", "id": req["id"]}
         if method == "initialize":
-            version = req["params"].get("protocolVersion")
-            supported = {"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
             result = {"protocolVersion": version if version in supported else "2025-03-26",
                       "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": {"name": "localswarm-windows", "version": "1"},
@@ -351,17 +362,17 @@ def bridge(cwd, lease):
             result = {}
         elif method == "tools/call":
             try:
-                name = req["params"]["name"]
+                name = params["name"]
                 if name not in COORDINATOR_TOOLS:
                     raise ValueError("Unknown coordinator tool.")
-                arguments = req["params"].get("arguments", {})
+                arguments = params.get("arguments", {})
                 validate(arguments, TOOLS[name][1])
                 repo = git_checkout(cwd)
                 reply = call_tool(repo, name, arguments, lease)
                 if name == "swarm_policy":
                     reply["checkout"] = str(repo)
                 result = {"content": [{"type": "text", "text": json.dumps(reply, ensure_ascii=False)}]}
-            except (OSError, ValueError, RuntimeError, KeyError, HTTPException, subprocess.SubprocessError) as exc:
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, HTTPException, subprocess.SubprocessError) as exc:
                 result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         else:
             print(json.dumps({**envelope, "error": {"code": -32601, "message": "Method not found"}}), flush=True)
