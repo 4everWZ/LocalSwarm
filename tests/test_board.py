@@ -21,13 +21,16 @@ from orchestrator import Orchestrator
 from swarm import Service, make_handler, mock_runner, remote
 
 
-def screenshot_png():
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+def png_chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
-            + chunk(b"tEXt", b"Fixture\x00" + b"a" * 100000)
-            + chunk(b"IDAT", zlib.compress(b"\x00\x40")) + chunk(b"IEND", b""))
+
+def screenshot_png(compressed=None):
+    if compressed is None:
+        compressed = zlib.compress(b"\x00\x40")
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+            + png_chunk(b"tEXt", b"Fixture\x00" + b"a" * 100000)
+            + png_chunk(b"IDAT", compressed) + png_chunk(b"IEND", b""))
 
 
 class BoardTest(unittest.TestCase):
@@ -136,6 +139,15 @@ class BoardTest(unittest.TestCase):
                     upload("actor-alpha", payload | {"png_base64": "C:/local.png"})
                 with self.assertRaisesRegex(RuntimeError, "complete still PNG"):
                     upload("actor-alpha", payload | {"png_base64": base64.b64encode(png[:-1]).decode()})
+                cursor = self.engine.latest_seq()
+                for invalid_data in (b"invalid zlib data", zlib.compress(b"\x00"),
+                                     zlib.compress(b"\x05\x40"), zlib.compress(b"\x00\x40\x00")):
+                    with self.subTest(invalid_data=invalid_data):
+                        invalid_png = base64.b64encode(screenshot_png(invalid_data)).decode()
+                        with self.assertRaisesRegex(RuntimeError, "complete still PNG"):
+                            upload("actor-alpha", payload | {"png_base64": invalid_png})
+                self.assertEqual(self.engine.latest_seq(), cursor)
+                self.assertFalse(self.board.screenshots({"plan_id": ["alpha"]})["items"])
                 first = upload("actor-alpha", payload)["seq"]
                 owner_file = self.engine.db_path.with_suffix(".owner")
                 image_file = self.engine.db_path.with_suffix(".png")
@@ -187,3 +199,15 @@ class BoardTest(unittest.TestCase):
             self.orchestrator.record_screenshot("alpha", "build", "coordinator", "extra", png)
         self.assertEqual(self.engine.latest_seq(), cursor)
         self.assertEqual(self.board.screenshot({"plan_id": ["alpha"], "seq": [str(cursor)]}), png)
+
+    def test_interlaced_indexed_screenshot_preserves_split_idat(self):
+        # In a 5×5, 2-bit Adam7 image, the first six passes have nine one-byte rows.
+        # Each row in the final pass has a filter byte followed by two data bytes.
+        compressed = zlib.compress(b"\x00" * (9 * 2 + 2 * 3))
+        png = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 5, 5, 2, 3, 0, 0, 1))
+               + png_chunk(b"PLTE", b"\x70\x80\x90") + png_chunk(b"IDAT", compressed[:3])
+               + png_chunk(b"IDAT", b"") + png_chunk(b"IDAT", compressed[3:]) + png_chunk(b"IEND", b""))
+        sequence = self.orchestrator.record_screenshot("alpha", "build", "coordinator", "Indexed fixture", png)["seq"]
+        item, = self.board.screenshots({"plan_id": ["alpha"]})["items"]
+        self.assertEqual((item["seq"], item["width"], item["height"]), (sequence, 5, 5))
+        self.assertEqual(self.board.screenshot({"plan_id": ["alpha"], "seq": [str(sequence)]}), png)

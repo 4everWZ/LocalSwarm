@@ -27,6 +27,16 @@ else:
 TERMINAL_WORKER_STATES = ("blocked", "paused", "failed", "limited", "cancelled", "interrupted")
 SCREENSHOT_BYTES = 1024 * 1024
 SCREENSHOT_LIMIT = 40
+PNG_BLOCK_BYTES = 64 * 1024
+PNG_CHANNELS = {
+    0: (1, (1, 2, 4, 8, 16)),
+    2: (3, (8, 16)),
+    3: (1, (1, 2, 4, 8)),
+    4: (2, (8, 16)),
+    6: (4, (8, 16)),
+}
+PNG_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+             (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 
 
 class Engine:
@@ -247,27 +257,89 @@ class Engine:
         return seq
 
     @staticmethod
+    def _screenshot_data(png, color, depth):
+        offset = 8
+        has_palette, has_data, past_data = False, False, False
+        while offset + 12 <= len(png):
+            length, kind = struct.unpack_from(">I4s", png, offset)
+            start = offset + 8
+            end = start + length
+            if (end + 4 > len(png) or not kind.isalpha() or kind in (b"acTL", b"fcTL", b"fdAT")
+                    or zlib.crc32(png[offset + 4:end]) != struct.unpack_from(">I", png, end)[0]):
+                break
+            if kind == b"IHDR":
+                if offset != 8:
+                    break
+            elif kind == b"PLTE":
+                if (has_palette or has_data or color in (0, 4) or not 3 <= length <= 768 or length % 3
+                        or (color == 3 and length // 3 > 1 << depth)):
+                    break
+                has_palette = True
+            elif kind == b"IDAT":
+                if past_data or (color == 3 and not has_palette):
+                    break
+                has_data = True
+                yield png[start:end]
+            elif kind == b"IEND":
+                if length == 0 and end + 4 == len(png):
+                    return
+                break
+            elif not kind[:1].islower():
+                break
+            else:
+                past_data = has_data
+            offset = end + 4
+        raise ValueError("screenshot must be a complete still PNG")
+
+    @staticmethod
+    def _screenshot_rows(width, height, bits_per_pixel, interlace):
+        passes = PNG_ADAM7 if interlace else ((0, 0, 1, 1),)
+        for x, y, dx, dy in passes:
+            columns = (width - x + dx - 1) // dx
+            rows = (height - y + dy - 1) // dy
+            if columns > 0:
+                row_bytes = 1 + (columns * bits_per_pixel + 7) // 8
+                for _ in range(rows):
+                    yield row_bytes
+
+    @staticmethod
     def _screenshot_dimensions(png):
         if (not 57 <= len(png) <= SCREENSHOT_BYTES or png[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
             raise ValueError("screenshot must be a PNG at most 1 MiB")
-        width, height = struct.unpack_from(">II", png, 16)
+        width, height, depth, color, compression, filter_method, interlace = struct.unpack_from(">IIBBBBB", png, 16)
         if not (1 <= width <= 4096 and 1 <= height <= 4096 and width * height <= 8 * 1024 * 1024):
             raise ValueError("screenshot dimensions exceed the 4096-pixel side or 8-Mi-pixel limit")
-        offset, has_pixels = 8, False
-        while offset + 12 <= len(png):
-            length, kind = struct.unpack_from(">I4s", png, offset)
-            end = offset + 8 + length
-            if end + 4 > len(png) or kind == b"acTL":
-                break
-            if zlib.crc32(png[offset + 4:end]) != struct.unpack_from(">I", png, end)[0]:
-                break
-            if kind == b"IEND":
-                if length == 0 and has_pixels and end + 4 == len(png):
-                    return width, height
-                break
-            has_pixels |= kind == b"IDAT" and length > 0
-            offset = end + 4
-        raise ValueError("screenshot must be a complete still PNG")
+        channels, depths = PNG_CHANNELS.get(color, (0, ()))
+        if depth not in depths or compression or filter_method or interlace not in (0, 1):
+            raise ValueError("screenshot must be a complete still PNG")
+
+        stream = zlib.decompressobj()
+        rows = Engine._screenshot_rows(width, height, channels * depth, interlace)
+        # Offset of the next filter byte relative to the current decode block.
+        next_row = 0
+        try:
+            for chunk in Engine._screenshot_data(memoryview(png), color, depth):
+                for offset in range(0, len(chunk), PNG_BLOCK_BYTES):
+                    compressed = chunk[offset:offset + PNG_BLOCK_BYTES]
+                    while not stream.eof:
+                        output = stream.decompress(compressed, PNG_BLOCK_BYTES)
+                        while next_row < len(output):
+                            row_bytes = next(rows, 0)
+                            if not row_bytes or output[next_row] > 4:
+                                raise ValueError("screenshot must be a complete still PNG")
+                            next_row += row_bytes
+                        next_row -= len(output)
+                        compressed = stream.unconsumed_tail
+                        if not compressed and len(output) < PNG_BLOCK_BYTES:
+                            break
+                    # PNG decoders ignore unused bytes after the zlib stream in the final IDAT.
+                    if stream.eof:
+                        break
+        except zlib.error as exc:
+            raise ValueError("screenshot must be a complete still PNG") from exc
+        if not stream.eof or next_row or next(rows, None) is not None:
+            raise ValueError("screenshot must be a complete still PNG")
+        return width, height
 
     def record_screenshot(self, actor, plan_id, task_id, caption, png):
         caption = caption.strip()
