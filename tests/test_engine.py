@@ -1,6 +1,8 @@
+import os
 import sqlite3
 from contextlib import closing
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -8,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from engine import Engine
+from runner import run_process
 
 
 def git(path, *args):
@@ -172,6 +175,150 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(self.engine.read()[-1]["status"], "limited")
 
+    def test_last_turn_exhausts_wait_and_cancel_preserves_workspace(self):
+        started = threading.Event()
+        calls = []
+
+        def run(request):
+            calls.append(request["actor"])
+            if request["actor"] == "waiter":
+                self.engine.post("waiter", ["coordinator"], "Should I continue?", "waiting")
+            else:
+                started.set()
+                request["cancel_event"].wait(5)
+            return {"session_id": "saved"}
+
+        self.engine = Engine(self.db, self.repo, run, max_workers=1, max_turns=1)
+        engine = self.engine
+        self.spawn(engine, "waiter")
+        self.pump(lambda: engine.member_summary(["waiter"])[0]["status"] == "limited")
+        self.assertFalse(engine.awaiting_reply("waiter"))
+        self.assertIn("Turn limit reached", engine.blocked_reason("waiter"))
+        with self.assertRaisesRegex(ValueError, "valid recipients"):
+            engine.post("waiter", ["unknown"], "Waiting?", "waiting")
+        worker = self.spawn(engine, "builder")
+        engine.tick()
+        self.assertTrue(started.wait(2))
+        engine.cancel("builder")
+        self.pump(lambda: not engine.member_summary(["builder"])[0]["active"])
+        self.assertEqual(engine.member_summary(["builder"])[0]["status"], "cancelled")
+        self.assertTrue(Path(worker["repo_path"]).is_dir())
+        engine.post("coordinator", ["builder"], "follow-up")
+        engine.tick()
+        self.assertEqual(calls, ["waiter", "builder"])
+        engine.close()
+        engine = self.engine_with(run)
+        self.assertTrue(engine.is_cancelled("builder"))
+        self.assertEqual(engine.tick()["launched"], [])
+
+    def test_closed_waits_alert_once_and_clear_after_a_new_delivery(self):
+        engine = self.engine_with(lambda req: {})
+        self.spawn(engine, "alpha")
+        self.spawn(engine, "beta")
+        alpha_seq = engine.post("alpha", ["beta"], "Waiting for beta", "waiting")
+        beta_seq = engine.post("beta", ["alpha"], "Waiting for alpha", "waiting")
+        # Model a persisted closed component after both requests have been seen.
+        with engine._txn():
+            engine._db.execute("UPDATE workers SET cursor=?", (beta_seq,))
+        engine.tick()
+        engine.tick()
+        notes = [e["content"] for e in engine.inbox("coordinator")["events"]]
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"#{alpha_seq}", notes[0])
+        self.assertIn(f"#{beta_seq}", notes[0])
+        self.assertTrue(all(member["stalled"] for member in engine.member_summary()))
+        engine.post("coordinator", ["alpha"], "Reply with the answer now")
+        engine.tick()
+        self.assertFalse(any(member["stalled"] for member in engine.member_summary()))
+
+    def test_plan_event_delivery_and_legacy_association(self):
+        engine = self.engine_with(lambda req: {})
+        self.spawn(engine, "legacy")
+        legacy = engine.post("coordinator", ["legacy"], "An old message")
+        submission = engine.post("coordinator", [], "Plan review submitted", "plan")
+        transition = engine.post("operator", [], "review/check: passed", "plan")
+        unrelated = engine.post("coordinator", [], "Plan review submitted")
+        engine.associate_members({"legacy": "review"})
+        engine.associate_legacy_plans({"review"}, {("review", "check")})
+        self.assertEqual({legacy, submission, transition},
+                         {event["seq"] for event in engine.read(plan_id="review") if event["seq"] >= legacy})
+        self.assertNotIn(unrelated, [event["seq"] for event in engine.read(plan_id="review")])
+        cursor = engine.latest_seq()
+        received = []
+        waiter = threading.Thread(target=lambda: received.append(engine.wait_for_events(cursor, "review", timeout=2)))
+        waiter.start()
+        engine.publish_plan_event("other:pass", "other", "Different plan", "passed")
+        engine.publish_plan_event("review:implementing", "review", "Routine status", "implementing")
+        engine.post("operator", [], "debug detail")
+        seq = engine.publish_plan_event("review:pass", "review", "Verified result", "passed")
+        self.assertEqual(engine.publish_plan_event("review:pass", "review", "Verified result", "passed"), seq)
+        waiter.join(3)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual([row["seq"] for row in received[0]["events"]], [seq])
+        self.assertFalse(received[0]["timed_out"])
+        self.assertTrue(engine.wait_for_events(received[0]["next_seq"], timeout=0)["timed_out"])
+
+    def test_paused_session_does_not_wake_until_explicitly_resumed(self):
+        calls = []
+
+        def run(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return {"status": "paused", "session_id": "saved", "content": "[quota] paused"}
+            return {"session_id": request["session_id"]}
+
+        engine = self.engine_with(run)
+        created = engine.spawn("builder", "implementation", "brief", ["allowed.txt"], "codex", "prior",
+                               reasoning_effort="low", timeout=123)
+        self.pump(lambda: engine.member_summary(["builder"])[0]["status"] == "paused")
+        engine.post("coordinator", ["builder"], "pending until resumed")
+        self.assertEqual(engine.tick()["launched"], [])
+        engine.resume("builder", "next", "medium", {"model": "coordinator", "reasoning_effort": "high"})
+        self.pump(lambda: len(calls) == 2)
+        self.assertEqual(calls[1]["session_id"], "saved")
+        self.assertEqual(calls[1]["repo_path"], created["repo_path"])
+        self.assertEqual((calls[1]["model"], calls[1]["reasoning_effort"], calls[1]["timeout"]), ("next", "medium", 123))
+        self.assertIn("pending until resumed", [item["content"] for item in calls[1]["events"]])
+        history = engine._db.execute("SELECT prior_model,model FROM worker_route_history").fetchone()
+        self.assertEqual(tuple(history), ("prior", "next"))
+
+    def test_cancellation_reaps_a_live_descendant_and_releases_the_slot(self):
+        stamp = self.root / "tick.txt"
+        descendant = (
+            "from pathlib import Path\nimport sys,time\n"
+            "for i in range(200):\n Path(sys.argv[1]).write_text(str(i))\n time.sleep(.05)\n"
+        )
+        wrapper = "import subprocess,sys; subprocess.call(sys.argv[1:])"
+        argv = [sys.executable, "-c", wrapper, sys.executable, "-c", descendant, str(stamp)]
+        successor = threading.Event()
+
+        def run(request):
+            if request["actor"] == "builder":
+                return run_process({**request, "backend": "codex"}, argv, os.environ, "", 9)
+            successor.set()
+            return {}
+
+        engine = self.engine_with(run, max_workers=1)
+        worker = self.spawn(engine)
+        self.spawn(engine, "successor")
+        engine.tick()
+        try:
+            for _ in range(120):
+                if stamp.exists():
+                    break
+                time.sleep(.025)
+            self.assertTrue(stamp.exists())
+            self.assertEqual(engine.member_summary(["successor"])[0]["status"], "queued")
+            self.assertFalse(successor.is_set())
+        finally:
+            engine.cancel("builder")
+        self.pump(successor.is_set)
+        self.assertTrue(Path(worker["repo_path"]).is_dir())
+        self.assertFalse(engine.member_summary(["builder"])[0]["active"])
+        last = stamp.read_text()
+        time.sleep(.15)
+        self.assertEqual(stamp.read_text(), last)
+
     def test_denies_hidden_out_of_scope_edit_even_if_reverted(self):
         engine = self.engine_with(lambda req: {})
         location = Path(self.spawn(engine)["repo_path"])
@@ -187,6 +334,20 @@ class EngineTest(unittest.TestCase):
             engine.merge("builder", revision)
         self.assertEqual((self.repo / "allowed.txt").read_text(), "base")
 
+
+class LauncherTest(unittest.TestCase):
+    def test_stderr_is_drained_and_only_diagnostic_category_retained(self):
+        payload = (
+            "import json,sys; print(json.dumps({'type':'thread.started','thread_id':'saved'}),flush=True); "
+            "sys.stderr.write('x'*262144+'\\nHTTP 429 Bearer secret-value https://example.invalid/open/private'); "
+            "raise SystemExit(1)"
+        )
+        req = {"backend": "codex", "repo_path": os.getcwd()}
+        result = run_process(req, [sys.executable, "-c", payload], os.environ, "", 5)
+        self.assertEqual((result["status"], result["session_id"]), ("paused", "saved"))
+        self.assertIn("[quota]", result["content"])
+        self.assertNotIn("secret-value", result["content"])
+        self.assertNotIn("example.invalid", result["content"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -84,15 +84,9 @@ def last_statuses(db, position, names=None):
     """, args))
 
 
-def member_status(member, statuses):
-    active = bool(member.get("active"))
-    status = statuses.get(member["name"])
-    member.update(active=active, status="running" if active else None if status == "running" else status)
-    return member
-
-
 class BoardAPI:
     def __init__(self, app):
+        self.app = app
         self.engine = app.engine
         self.orchestrator = app.orchestrator
         self.uri = Path(self.engine.db_path).resolve().as_uri() + "?mode=ro"
@@ -115,8 +109,10 @@ class BoardAPI:
             "/board/messages": self.messages,
             "/board/members": self.members,
             "/board/plans": self.plans,
+            "/board/plan-options": self.plan_options,
             "/board/plan": self.plan,
             "/board/task": self.task,
+            "/board/review-history": self.review_history,
             "/board/graph": self.graph,
         }
         return routes[path](query)
@@ -135,8 +131,12 @@ class BoardAPI:
             raise ValueError("all must be 0 or 1")
         term = parameter(query, "q").strip().lower()
         member = parameter(query, "member")
+        plan_id = parameter(query, "plan_id")
         filters = ["1" if all_events == "1" else MESSAGE]
         args = {"limit": PAGE_SIZE, "term": term, "member": member}
+        if plan_id:
+            filters.append(self.engine.event_plan_sql())
+            args["plan_id"] = plan_id
         if term:
             filters.append("instr(board_lower(content), :term) > 0")
         if member:
@@ -180,25 +180,23 @@ class BoardAPI:
                     next_before=next_before, next_after=next_after)
 
     def members(self, _query):
+        members = self.app.members()
         with self.read_db() as db:
             latest = latest_sequence(db)
-            rows = db.execute(
-                "SELECT name, role, backend, model, reasoning_effort, active FROM workers ORDER BY name"
-            )
-            members = {row["name"]: dict(row) for row in rows}
             names = [row[0] for row in db.execute("""
                 SELECT name FROM workers
                 UNION SELECT actor FROM events WHERE actor <> ''
                 UNION SELECT value FROM events JOIN json_each(events.mentions) WHERE value <> ''
                 ORDER BY 1
             """)]
-            if "coordinator" in names:
-                members["coordinator"] = {"name": "coordinator", "role": "coordinator"}
-            statuses = last_statuses(db, latest)
-            messages = dict(db.execute(f"SELECT actor, max(seq) FROM events WHERE {MESSAGE} GROUP BY actor"))
-            for name, member in members.items():
-                member_status(member, statuses)["last_message"] = messages.get(name)
-        return dict(members=list(members.values()), names=names, latest_seq=latest)
+        return dict(members=members, names=names, latest_seq=latest)
+
+    def plan_options(self, _query):
+        if self.orchestrator is None:
+            return {"plan_ids": []}
+        with self.orchestrator._lock:
+            ids = [row[0] for row in self.orchestrator._db.execute("SELECT plan_id FROM plans ORDER BY plan_id")]
+        return {"plan_ids": ids}
 
     def plans(self, _query):
         plans = []
@@ -228,35 +226,48 @@ class BoardAPI:
         tasks = []
         for task in plan["tasks"]:
             summary = {key: task[key] for key in ("id", "status", "integrated", "waiting_on", "worker", "verifier")}
-            if task["status"] == "blocked" and task["evidence"]:
+            summary["topic"] = task.get("topic")
+            if task["status"] in ("blocked", "needs_reverify", "canceled") and task["evidence"]:
                 line = " ".join(task["evidence"].split())
                 summary["blocker"] = line if len(line) <= 220 else line[:219] + "…"
             tasks.append(summary)
-        actors = sorted({task[role] for task in tasks for role in ("worker", "verifier")})
+        members = self.app.members(plan["plan_id"])
         with self.read_db() as db:
             latest = latest_sequence(db)
-            members = []
-            if actors:
-                placeholders = ", ".join("?" for _ in actors)
-                members = [dict(row) for row in db.execute(f"""
-                    SELECT name, role, backend, model, reasoning_effort, active, archive_state
-                    FROM workers WHERE name IN ({placeholders}) ORDER BY name
-                """, actors)]
-                statuses = last_statuses(db, latest, [member["name"] for member in members])
-                for member in members:
-                    member_status(member, statuses)
         return {"plan": {key: plan[key] for key in ("plan_id", "goal", "status", "coordinator")} |
                 {"tasks": tasks}, "members": members, "latest_seq": latest}
 
-    def task(self, query):
+    def selected_task(self, query):
         task_id = parameter(query, "task_id")
         if not task_id:
             raise KeyError("unknown task")
         plan = self.selected_plan(query)
         for task in plan["tasks"]:
             if task["id"] == task_id:
-                return {"task": task}
+                return task
         raise KeyError("unknown task")
+
+    def task(self, query):
+        task = self.selected_task(query)
+        result = {"task": task}
+        if task["status"] == "passed" and not task["integrated"]:
+            try:
+                preview = self.app.integration_preview(task["worker"])
+            except (OSError, RuntimeError, ValueError):
+                # The target or candidate can move between the summary and the preview.
+                result["integration_unavailable"] = True
+            else:
+                if preview["revision"] == task["revision"]:
+                    result["integration"] = {key: preview[key] for key in (
+                        "worker", "revision", "base_revision", "paths", "stat", "ready", "blocker"
+                    ) if key in preview}
+                else:
+                    result["integration_unavailable"] = True
+        return result
+
+    def review_history(self, query):
+        task = self.selected_task(query)
+        return self.orchestrator.review_history(parameter(query, "plan_id"), task["id"], number(query, "before"))
 
     @staticmethod
     def _edge(row):

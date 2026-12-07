@@ -12,7 +12,9 @@ Replay reads persisted events in sequence. The mention graph projects message tr
 
 The scheduler scans each worker's unclaimed sequence range once and only loads addressed rows. A durable claim advances through the range the scheduler inspected. New posts and completed turns wake the scheduler. It also checks the target Git revision for changes made outside the service. Browser requests use paginated message and graph views and separate member and plan summaries. The legacy snapshot remains available for existing consumers.
 
-Named recipients and `@plan:<id>` expand to concrete board recipients before a post is stored. Plan group routing includes spawned members of the current unfinished attempts. The main coordinator reads compact plan state and its paginated inbox. The inbox includes explicit board messages addressed to that actor. Scheduler output and peer-only handoffs stay in the full history.
+Named recipients and `@plan:<id>` expand to concrete board recipients before a post is stored. Plan group routing includes spawned members of the current unfinished attempts. A separate event-to-plan association serves history filters without changing address-based delivery. The coordinator can wait on the board's event notification with a bounded cursor. The plan database commits state and its outbox together. The board dequeues by an idempotent key to preserve task events across restart.
+
+Explicit board waits reference live recipients. The scheduler distinguishes active, queued, waiting and terminal members. It reports closed wait sets and exhausted turn limits without invoking a model. Cancellation persists before the process tree is signalled, and late reports cannot validate cancelled work.
 
 ## Task plans and evidence
 
@@ -22,19 +24,19 @@ Implementation and verification are separate phases of each attempt. An implemen
 
 Codex routing uses the submitting chat's coordinator budget, the configured model tiers, and the authenticated Codex `model/list` capabilities. The operator can replace the tier policy. A service started with the legacy fixed coordinator flags enforces that additional ceiling. `swarm_policy` previews routes for a supplied coordinator without creating worktrees.
 
-The service saves the coordinator budget and resolved model and effort for each role at submission. Retries, restarts, and addressed turns use those saved assignments. Dispatch checks whether the saved pair is still available and reports a blocker when it cannot be used. A new coordinator setting applies to subsequent submissions. Legacy records without a coordinator budget need the legacy service flags to dispatch.
+The service saves the coordinator budget, resolved model and effort, and worker timeout at submission. Automatic retries, restarts and addressed turns use saved assignments. An explicit recovery validates the active chat's budget and records the route change. Plan amendments use optimistic revisions and request IDs and apply path extensions to future assignments. Dispatch checks availability and reports a blocker when the saved pair cannot be used. Legacy records without a coordinator budget need the legacy service flags to dispatch.
 
 ## Provider sessions and Git
 
 The Codex adapter uses `codex exec --json` and `codex exec resume`; the Claude Code adapter uses print mode, structured output, and `--resume`. A saved provider session ID restores conversation context in a new process, not a suspended process or in-flight command. The mock adapter exercises the scheduler without contacting a provider.
 
-A worker's proposed Git revision and its target base are explicit. A verifier can be pinned to the candidate revision. Merge authorization is separate from an agent report: the terminal operator approves the exact pair, and the service checks the clean target, expected revisions, and paths across the commit range before a fast-forward. When parallel proposals diverge, the target rejects the stale fast-forward; build on the updated base and verify the replacement commit before trying to integrate it. Worktree and merge checks do not replace the operator-provisioned launcher for process and credential isolation.
+A worker's proposed Git revision and its target base are explicit. The terminal operator approves the exact pair. The service checks the clean target, expected revisions and paths across every commit before a fast-forward. When parallel proposals diverge, LocalSwarm preserves original reports and prepares disjoint changes on the new base in an isolated worktree. Preparation intent and candidate generations are durable, and Git refs pin the exact inputs and outputs. Each generation has its own Verifier and approval. A conflicting candidate blocks for coordinator review. Worktree and merge checks complement the operator-provisioned launcher for process and credential isolation.
 
 Run the local tests with `python -m unittest discover -s tests -v` (or `python3` where that is the interpreter name). Windows uses an exclusive byte-range lock for the board database and launches native `.exe` or `.py` worker wrappers without a shell.
 
-On Windows, a CLI that emits `turn.completed` and stalls while exiting is reaped after a short shutdown grace period. The scheduler records the completed turn after the process tree is stopped. A worker without a complete provider receipt still fails on timeout.
+On Windows, a CLI that emits `turn.completed` and stalls while exiting is reaped after a short shutdown grace period. The scheduler records the completed turn after the process tree is stopped. A worker without a complete provider receipt still fails on timeout. Provider diagnostics keep a bounded stderr tail in memory and persist only controlled failure categories and hints.
 
-The Windows host starts checkout services on demand. Live HTTP requests, active MCP leases, outstanding worker work, and tasks that can advance via Git keep an idle-enabled service awake. Worktree archiving tracks eligibility in the worker record and pins the integrated revision under `refs/localswarm/archived/` before asking Git to remove the worktree. The archive state can be reconciled after interruption. A later turn restores the worktree and uses the saved provider session and budget.
+The Windows host starts checkout services on explicit activation, dispatch or opening a board. MCP discovery and reads never wake an asleep checkout. Live HTTP requests, active MCP leases, outstanding worker work, and tasks that can advance via Git keep an idle-enabled service awake. Worktree archiving tracks eligibility in the worker record and pins the integrated revision under `refs/localswarm/archived/` before asking Git to remove the worktree. The archive state can be reconciled after interruption. A later turn restores the worktree and uses the saved provider session and budget.
 
 ## Related systems
 

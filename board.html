@@ -48,6 +48,7 @@ main { padding-block:16px 24px }
 .check { display:inline-flex; align-items:center; gap:5px; min-height:36px; white-space:nowrap; cursor:pointer }
 .filters { padding:8px 0 2px }
 .filters select { max-width:100%; min-width:0 }
+.board-scope { display:flex; flex-wrap:wrap; align-items:center; gap:7px; padding-top:8px }
 .feed-scroll { height:clamp(13rem,calc(100dvh - 15rem),60rem); overflow:auto; overflow-anchor:none; overscroll-behavior:contain; margin-top:10px; padding:3px; }
 .feed-scroll:focus-visible { outline-offset:0 }
 .older { margin:0 0 6px 3px }
@@ -86,8 +87,8 @@ main { padding-block:16px 24px }
 }
 .plan-list,.connections { margin-top:10px }
 .plan-link .identity::before { transform:rotate(-45deg) }
-.overview-toolbar { display:flex; align-items:center; gap:12px }
-.overview-toolbar h2 { font-size:14px; color:var(--sub) }
+.overview-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px }
+.overview-toolbar h2 { flex:1; font-size:14px; color:var(--sub) }
 .overview-goal { padding:13px 0; border-bottom:1px solid var(--line) }
 .overview-goal h3 { font-size:21px; line-height:1.25 }
 .overview-goal p { white-space:pre-wrap }
@@ -105,6 +106,8 @@ main { padding-block:16px 24px }
 .overview-group { margin-bottom:13px }
 .overview-group h4 { font-size:13px; margin:0 0 4px }
 .overview-group .task-list { margin-left:0 }
+.topic-filter { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px }
+.topic-filter select { max-width:100%; min-width:0 }
 .overview-group .disclosure .meta {
  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden;
 }
@@ -116,7 +119,16 @@ main { padding-block:16px 24px }
 .task-details { display:grid; grid-template-columns:minmax(90px,auto) minmax(0,1fr); gap:4px 10px; margin:3px 6px 12px; font-size:13px }
 .task-details dt { color:var(--sub) }
 .task-details dd { margin:0; white-space:pre-wrap }
-.revision { font-family:ui-monospace,monospace; user-select:all }
+.revision,.command { font-family:ui-monospace,monospace; user-select:all }
+.integration-details { margin:3px 6px 12px; padding:9px 10px; background:var(--soft); border-radius:6px; font-size:13px }
+.integration-details .task-details { margin:6px 0 }
+.integration-details pre { white-space:pre-wrap; margin:0 }
+.integration-details ul { margin:0; padding-inline-start:16px }
+.integration-details .command { display:block; margin:6px 0; padding:6px; background:#fff; border-radius:4px }
+.copy-status { margin-left:7px }
+.review-history { margin:3px 6px 12px }
+.review-history li { padding:5px 0 }
+.review-history .toolbar { margin-top:6px }
 .replay { margin-bottom:12px; padding-bottom:10px; border-bottom:1px solid var(--line) }
 .replay input { flex:1 1 130px; min-width:0; accent-color:var(--blue) }
 .replay output { flex-basis:100% }
@@ -157,7 +169,12 @@ main { padding-block:16px 24px }
 <button id="filters-toggle" type="button" aria-expanded="false" aria-controls="filters">Filters</button>
 <label class="check"><input id="follow" type="checkbox" checked> Follow</label>
 </div>
+<div id="board-scope" class="board-scope" hidden>
+<span id="board-scope-name" class="meta"></span><button id="clear-plan-filter" type="button">Show all plans</button>
+</div>
 <div id="filters" class="filters" hidden>
+<label for="plan-filter" class="sr-only">Plan filter</label>
+<select id="plan-filter"><option value="">All plans</option></select>
 <label class="sr-only" for="member-direction">Message direction</label>
 <select id="member-direction"><option value="either">From or to</option><option value="from">From</option><option value="to">To</option></select>
 <label class="sr-only" for="member-filter">Member filter</label>
@@ -197,7 +214,10 @@ main { padding-block:16px 24px }
 <ul id="plans" class="plan-list"></ul><p id="plans-empty" class="empty" hidden></p>
 </div>
 <div id="plan-overview" hidden>
-<div class="overview-toolbar"><button id="back-plans" type="button">← All plans</button><h2 id="overview-title" tabindex="-1">Overview</h2></div>
+<div class="overview-toolbar">
+<button id="back-plans" type="button">← All plans</button><h2 id="overview-title" tabindex="-1">Overview</h2>
+<button id="plan-messages" type="button" hidden>View plan messages</button>
+</div>
 <p id="overview-note" class="meta overview-alert" role="status" hidden></p>
 <button id="overview-retry" type="button" hidden>Retry overview</button>
 <div id="overview-content" hidden>
@@ -211,7 +231,9 @@ main { padding-block:16px 24px }
 </div>
 <div class="overview-grid">
 <section class="overview-area" aria-labelledby="overview-tasks-title">
-<h3 id="overview-tasks-title">Tasks</h3><div id="overview-tasks"></div>
+<h3 id="overview-tasks-title">Tasks</h3>
+<div id="topic-filter" class="topic-filter" hidden><label for="topic">Delivery topic</label><select id="topic"><option value="">All topics</option></select></div>
+<div id="overview-tasks"></div>
 </section>
 <section class="overview-area overview-roster" aria-labelledby="overview-members-title">
 <h3 id="overview-members-title">Plan members</h3><div id="overview-members"></div>
@@ -231,6 +253,7 @@ const $={
  scrub:byId("scrub"), play:byId("play"), live:byId("live"), clock:byId("clock"),
  activity:byId("activity"), eventCount:byId("event-count"), boardEmpty:byId("board-empty"),
  feed:byId("feed-scroll"), search:byId("search"), filters:byId("filters"), filtersToggle:byId("filters-toggle"),
+ planFilter:byId("plan-filter"), boardScope:byId("board-scope"), boardScopeName:byId("board-scope-name"),
  direction:byId("member-direction"), member:byId("member-filter"), allEvents:byId("all-events"),
  follow:byId("follow"), older:byId("older"), newer:byId("newer"), latest:byId("latest"),
  roster:byId("roster"), membersEmpty:byId("members-empty"),
@@ -243,8 +266,9 @@ const maxMessages=5*pageSize;
 const canConnect=location.protocol==="http:"||location.protocol==="https:" ? ["localhost","127.0.0.1","[::1]"].includes(location.hostname) : false;
 const requests=new Map();
 let plans=[],planStale=false,openPlan=null,openTask=null,expandedTask=null;
-let overview=null,overviewError=false,integratedOpen=false,planListScroll=0;
-let feedRows=new Map(),filterNames=[];
+let reviewTrail=null;
+let overview=null,overviewError=false,integratedOpen=false,earlierMembersOpen=false,planListScroll=0;
+let feedRows=new Map(),filterNames=[],planFilterIds=[],planFilter="";
 let feed=emptyFeed();
 let graph=null,graphIndex=null,graphThrough=null,graphOffset=0,graphNext=null;
 let source=null,retryTimer=null,replayTimer=null,refreshTimer=null,interactionTimer=null,pollTimer=null;
@@ -256,7 +280,7 @@ function emptyFeed(){
 const clean=v=>typeof v==="string"?v.trim():"";
 function node(tag,value,cls){const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n;}
 function el(tag,ns){const n=document.createElementNS("http://www.w3.org/2000/svg",tag); for(const [k,v] of Object.entries(ns||{}))n.setAttribute(k,String(v));return n;}
-function tone(s){if(/complete|success|ready|idle|done|online|passed/i.test(s))return "good";if(/fail|error|blocked|cancel/i.test(s))return "bad";if(/run|wait|queue|pause|work|busy|pending|implement|verif/i.test(s))return "warn";return "neutral";}
+function tone(s){if(/complete|success|ready|idle|done|online|passed/i.test(s))return "good";if(/fail|error|blocked|cancel|limited|stall/i.test(s))return "bad";if(/run|wait|queue|pause|work|busy|pending|implement|verif/i.test(s))return "warn";return "neutral";}
 function pill(s){const n=node("span",s||"Not recorded","pill");n.dataset.tone=tone(s||"");return n}
 function seqOf(v){if(typeof v!=="number"&&(typeof v!=="string"||!/^[0-9]+$/.test(v)))return null;const n=Number(v);return Number.isSafeInteger(n)&&n>=0?n:null;}
 function normalEvent(raw){
@@ -264,13 +288,26 @@ function normalEvent(raw){
  const seq=seqOf(raw.seq); if(seq===null)return null;
  return {seq,actor:clean(raw.actor),mentions:Array.isArray(raw.mentions)?raw.mentions.map(clean).filter(Boolean):[],content:typeof raw.content==="string"?raw.content:"",status:clean(raw.status),created_at:clean(raw.created_at),kind:clean(raw.kind),source:clean(raw.source)};
 }
-function normalMember(raw){const name=clean(raw?.name);return name?{name,role:clean(raw.role),status:raw.active?"Running":clean(raw.status),backend:clean(raw.backend),model:clean(raw.model),effort:clean(raw.reasoning_effort),lastMessage:seqOf(raw.last_message)}:null;}
+function normalMember(raw){
+ const name=clean(raw?.name);
+ if(!name)return null;
+ const state=clean(raw.status);
+ const status=raw.stalled?"Stalled":state.toLowerCase()==="running"||(!state&&raw.active)?"Running":state;
+ return {name,role:clean(raw.role),status,backend:clean(raw.backend),
+  model:clean(raw.model),effort:clean(raw.reasoning_effort),lastMessage:seqOf(raw.last_message),
+  turns:seqOf(raw.turns),maxTurns:seqOf(raw.max_turns),waiting:labels(raw.waiting_on)};
+}
 function labelText(v){return typeof v==="object"&&v?clean(v.message)||clean(v.reason)||clean(v.summary)||clean(v.id)||clean(v.name):clean(v);}
 function labels(v){return (Array.isArray(v)?v:[v]).map(labelText).filter(Boolean);}
 function normalTask(t){
  const id=clean(t?.id)||clean(t?.task_id); if(!id)return null;
  const revision=[t.review_sha,t.revision?.sha,t.revision,t.sha,t.commit_sha,t.commit].find(v=>typeof v==="string"&&/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(v))||"";
- return {id,brief:clean(t.brief)||clean(t.goal)||clean(t.title),criterion:clean(t.criterion),waiting:labels(t.waiting_on),attempt:Number.isInteger(t.attempt)&&t.attempt>0?String(t.attempt):"",state:clean(t.state)||clean(t.status),needs:labels(t.needs??t.dependencies??t.depends_on),worker:labelText(t.worker??t.assignee),verifier:labelText(t.verifier??t.reviewer),notes:[...new Set([...labels(t.blockers??t.blocker),...labels(t.diagnostic??t.reason??t.error)])],blocker:clean(t.blocker),revision,evidence:labelText(t.evidence),integrated:typeof t.integrated==="boolean"?t.integrated:null};
+ return {id,brief:clean(t.brief)||clean(t.goal)||clean(t.title),criterion:clean(t.criterion),waiting:labels(t.waiting_on),
+  attempt:seqOf(t.attempt),state:clean(t.state)||clean(t.status),needs:labels(t.needs??t.dependencies??t.depends_on),
+  worker:labelText(t.worker??t.assignee),verifier:labelText(t.verifier??t.reviewer),topic:clean(t.topic),
+  notes:[...new Set([...labels(t.blockers??t.blocker),...labels(t.diagnostic??t.reason??t.error)])],blocker:clean(t.blocker),
+  revision,sourceRevision:clean(t.source_revision),reviewGeneration:seqOf(t.review_generation),
+  evidence:labelText(t.evidence),integrated:typeof t.integrated==="boolean"?t.integrated:null};
 }
 function normalPlan(p){
  const id=clean(p?.id)||clean(p?.plan_id);
@@ -281,6 +318,7 @@ function normalPlan(p){
 function setPlans(s){
  planStale=false;
  plans=(Array.isArray(s?.plans)?s.plans:[]).map(normalPlan).filter(Boolean);
+ updatePlanFilter(plans.map(plan=>plan.id));
 }
 function timeString(value){if(!value)return "";const d=new Date(value);return Number.isNaN(d.getTime())?value:d.toLocaleString([], {month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"});}
 function statusMessage(message,state=""){ $.connection.textContent=message;$.connection.dataset.state=state; }
@@ -288,7 +326,7 @@ function notice(message,allowRetry=false,allowDemo=true){$.notice.hidden=!messag
 function activate(name,focus=false){
  if(activeTab!==name){
   cancelView();
-  if(activeTab==="plans")expandedTask=null;
+  if(activeTab==="plans"){expandedTask=null;reviewTrail=null;}
  }
  activeTab=name;document.title="Local Swarm · "+name[0].toUpperCase()+name.slice(1);
  for(const t of tabNames){const selected=name===t, tab=byId("tab-"+t);tab.setAttribute("aria-selected",String(selected));tab.tabIndex=selected?0:-1;byId("view-"+t).hidden=!selected;}
@@ -305,8 +343,19 @@ function updateTimeline(){
  $.clock.textContent=msg;$.scrub.setAttribute("aria-valuetext",msg);
  $.play.textContent=playing?"Pause":index===count?"Replay":"Play";$.play.setAttribute("aria-label",playing?"Pause replay":index===count?"Replay from beginning":"Play replay");
 }
-const attentionStatuses=new Set(["blocked","failed","interrupted","limited","error","cancelled","canceled"]);
+const attentionStatuses=new Set(["blocked","failed","interrupted","limited","paused","stalled","error"]);
+const canceledStatuses=new Set(["cancelled","canceled"]);
 const completeStatuses=new Set(["done","complete","completed","passed","success"]);
+function updatePlanFilter(ids){
+ const sorted=Array.from(new Set([...ids,planFilter].filter(Boolean))).sort((a,b)=>a.localeCompare(b));
+ if(sorted.length!==planFilterIds.length||!sorted.every((id,i)=>id===planFilterIds[i])){
+  $.planFilter.replaceChildren(new Option("All plans",""),...sorted.map(id=>new Option(id,id)));
+  planFilterIds=sorted;
+ }
+ $.planFilter.value=planFilter;
+ $.boardScope.hidden=!planFilter;
+ $.boardScopeName.textContent=planFilter?"Plan · "+planFilter:"";
+}
 function updateMemberFilter(names){
  const sorted=Array.from(new Set([...names,$.member.value].filter(Boolean))).sort((a,b)=>a.localeCompare(b));
  if(sorted.length===filterNames.length&&sorted.every((name,i)=>name===filterNames[i]))return;
@@ -348,7 +397,7 @@ function syncFeed(items){
  feedRows=next;
 }
 function renderBoard({pin=false}={}){
- const all=$.allEvents.checked,filterCount=Number(Boolean($.member.value))+Number(all);
+ const all=$.allEvents.checked,filterCount=Number(Boolean(planFilter))+Number(Boolean($.member.value))+Number(all);
  $.filtersToggle.textContent=filterCount?"Filters ("+filterCount+")":"Filters";
  const top=$.feed.getBoundingClientRect().top;
  const anchor=Array.from(feedRows.values()).find(row=>row.getBoundingClientRect().bottom>top);
@@ -393,14 +442,21 @@ function resetFeed(delay=0){
  if(delay)interactionTimer=setTimeout(()=>{interactionTimer=null;loadFeed("latest");},delay);
  else loadFeed("latest");
 }
+function memberActivity(member){
+ return [
+  member.turns!==null&&member.maxTurns!==null?member.turns+" / "+member.maxTurns+" turns":"",
+  member.lastMessage!==null?"Latest message #"+member.lastMessage:"",
+  member.waiting.length?"Waiting on "+member.waiting.join(", "):"",
+ ].filter(Boolean).join(" · ");
+}
 function renderMembers(states){
- const groups=new Map([["Coordinator",[]],["Needs attention",[]],["Active",[]],["Standing by",[]],["Other members",[]]]);
+ const groups=new Map([["Coordinator",[]],["Needs attention",[]],["Active",[]],["Standing by",[]],["Other members",[]],["Canceled",[]]]);
  const focusName=$.roster.contains(document.activeElement)?document.activeElement.dataset.member:"";
  let focusButton=null;
  for(const m of states){
   const coordinator=m.name.toLowerCase()==="coordinator"||m.role.toLowerCase()==="coordinator";
   const state=m.status.toLowerCase();
-  const group=coordinator?"Coordinator":attentionStatuses.has(state)?"Needs attention":
+  const group=coordinator?"Coordinator":canceledStatuses.has(state)?"Canceled":attentionStatuses.has(state)?"Needs attention":
    state==="running"?"Active":completeStatuses.has(state)||state==="waiting"||state==="idle"?"Standing by":"Other members";
   groups.get(group).push(m);
  }
@@ -416,9 +472,11 @@ function renderMembers(states){
    button.append(head);
    const model=[m.role,m.backend,m.model,m.effort].filter(Boolean).join(" · ");
    if(model)button.append(node("span",model,"meta"));
-   if(m.lastMessage!==null)button.append(node("span","Latest message #"+m.lastMessage,"meta"));
+   const detail=memberActivity(m);
+   if(detail)button.append(node("span",detail,"meta"));
    button.addEventListener("click",()=>{
     updateMemberFilter([...filterNames,m.name]);
+    planFilter="";updatePlanFilter(planFilterIds);
     $.search.value="";$.direction.value="either";$.member.value=m.name;
     setFiltersOpen(true);feed=emptyFeed();activate("board",true);
    });
@@ -482,26 +540,117 @@ function disclosure(key,title,state,caption,expanded,action){
  button.addEventListener("click",action);
  return button;
 }
-function taskDetails(t){
+function taskDetails(t,review,unavailable){
+ const fragment=document.createDocumentFragment();
  const details=node("dl",undefined,"task-details");
  const fields=[
-  ["Brief",t.brief],["Depends on",t.needs.join(", ")],["Waiting on",t.waiting.join(", ")],
+  ["Brief",t.brief],["Delivery topic",t.topic],["Depends on",t.needs.join(", ")],["Waiting on",t.waiting.join(", ")],
   ["Criterion",t.criterion],["Attempt",t.attempt],["Worker",t.worker],["Verifier",t.verifier],
   ["Blockers / notes",t.notes.join("\n")],[t.state==="blocked"?"Blocker evidence":"Review evidence",t.evidence],
+  ["Review generation",t.reviewGeneration],["Original implementation revision",t.sourceRevision,"revision"],
   ["Review revision",t.revision,"revision"],
  ];
  for(const [label,value,cls] of fields){
   if(value)details.append(node("dt",label),node("dd",value,cls));
  }
- return details.childNodes.length?details:node("p","No task details recorded.","empty");
+ if(details.childNodes.length)fragment.append(details);
+ else fragment.append(node("p","No task details recorded.","empty"));
+ if(review)fragment.append(integrationDetails(t,review));
+ else if(unavailable)fragment.append(node("p","The integration preview is out of date or unavailable.","empty"));
+ fragment.append(reviewHistory(t));
+ return fragment;
+}
+function reviewHistory(task){
+ const panel=node("div",undefined,"review-history");
+ const toggle=node("button","Review history"),key="review-"+task.id;
+ toggle.type="button";toggle.dataset.disclosure=key;
+ toggle.setAttribute("aria-expanded",String(Boolean(reviewTrail)));
+ toggle.addEventListener("click",()=>{
+  if(reviewTrail){abortRequest("history");reviewTrail=null;renderOverview();}
+  else{reviewTrail={trail:[],page:null,error:false,open:new Set()};renderOverview();loadReviewHistory([]);}
+ });
+ panel.append(toggle);
+ if(!reviewTrail)return panel;
+ const {trail,page,error,open}=reviewTrail;
+ if(error){
+  const retry=node("button","Retry review history");retry.type="button";
+  retry.addEventListener("click",()=>loadReviewHistory(trail));
+  panel.append(node("p","Review history could not be loaded.","empty"),retry);
+ }
+ if(!page){
+  if(!error)panel.append(node("p","Loading review history…","empty"));
+  return panel;
+ }
+ if(!page.reports.length){panel.append(node("p","No reports recorded.","empty"));return panel;}
+ const list=node("ul",undefined,"links");
+ for(const report of page.reports){
+  const item=node("li"),detail=node("details");
+  detail.open=open.has(report.seq);
+  detail.addEventListener("toggle",()=>{
+   if(!detail.isConnected)return;
+   if(detail.open)open.add(report.seq);else open.delete(report.seq);
+  });
+  detail.append(node("summary",report.verdict+" · "+report.actor+" · Attempt "+report.attempt),
+   node("p",report.revision,"meta revision"),node("p",report.evidence,"details-body"));
+  item.append(detail);list.append(item);
+ }
+ panel.append(list);
+ if(trail.length||page.next_before!==null){
+  const nav=node("div",undefined,"toolbar"),newer=node("button","Newer reports"),older=node("button","Older reports");
+  newer.type=older.type="button";newer.dataset.disclosure=key+"-newer";older.dataset.disclosure=key+"-older";
+  newer.disabled=!trail.length;older.disabled=page.next_before===null;
+  newer.addEventListener("click",()=>loadReviewHistory(trail.slice(0,-1)));
+  older.addEventListener("click",()=>loadReviewHistory([...trail,page.next_before]));
+  nav.append(newer,older);panel.append(nav);
+ }
+ return panel;
+}
+function integrationDetails(t,review){
+ const panel=node("section",undefined,"integration-details"),details=node("dl",undefined,"task-details");
+ panel.append(node("h4","Integration preview"));
+ details.append(node("dt","Target base"),node("dd",review.base_revision,"revision"));
+ if(Array.isArray(review.paths)&&review.paths.length){
+  const paths=node("ul");
+  for(const path of review.paths)paths.append(node("li",path));
+  const value=node("dd");value.append(paths);
+  details.append(node("dt","Changed files"),value);
+ }
+ if(review.stat){
+  const value=node("dd");value.append(node("pre",review.stat));
+  details.append(node("dt","Diff summary"),value);
+ }
+ panel.append(details);
+ if(review.ready===false){
+  panel.append(node("p",clean(review.blocker)||"The candidate cannot be integrated yet.","meta"));
+  return panel;
+ }
+ const sha=/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+ const worker=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+ if(!(worker.test(review.worker)&&sha.test(review.revision)&&sha.test(review.base_revision)))return panel;
+ const command=["python swarm.py",location.port?"--port "+location.port:"","merge",review.worker,
+  "--revision",review.revision,"--base-revision",review.base_revision].filter(Boolean).join(" ");
+ const copy=node("button","Copy merge command"),status=node("span",undefined,"meta copy-status");
+ copy.type="button";copy.dataset.disclosure="copy-"+t.id;
+ status.setAttribute("role","status");
+ copy.addEventListener("click",async()=>{
+  try{
+   await navigator.clipboard.writeText(command);
+   status.textContent="Copied.";
+  }catch(_){status.textContent="Select and copy the command above.";}
+ });
+ panel.append(node("p","Run from the LocalSwarm directory and enter the terminal operator code.","meta"),
+  node("code",command,"command"),copy,status);
+ return panel;
 }
 const reviewStates=new Set(["ready_for_verification","verifying","verification_reported"]);
 const taskGroups=[
  ["Blocked",task=>task.state==="blocked"],
+ ["Needs re-verification",task=>task.state==="needs_reverify"],
  ["In review",task=>reviewStates.has(task.state)],
  ["Awaiting integration",task=>task.state==="passed"&&!task.integrated],
  ["In progress",task=>task.state==="implementing"],
  ["Pending",task=>task.state==="pending"],
+ ["Canceled",task=>canceledStatuses.has(task.state)],
  ["Integrated",task=>task.state==="passed"&&task.integrated],
 ];
 function planLabel(plan){
@@ -512,15 +661,19 @@ function taskList(entries){
  const tasks=node("ul",undefined,"task-list");
  for(const t of entries){
   const row=node("li"),expanded=openTask===t.id;
-  const caption=t.blocker||(t.waiting.length?"Waiting on "+t.waiting.join(", "):"");
-  const state=t.state==="passed"?(t.integrated?"Integrated":"Awaiting integration"):t.state;
+  const caption=[t.topic,t.blocker||(t.waiting.length?"Waiting on "+t.waiting.join(", "):"")].filter(Boolean).join(" · ");
+  const state=t.state==="passed"?(t.integrated?"Integrated":"Awaiting integration"):
+   t.state==="needs_reverify"?"Needs re-verification":t.state;
   row.append(disclosure("task-"+t.id,t.id,state,caption,expanded,()=>{
-   abortRequest("task");
+   abortRequest("task");abortRequest("history");reviewTrail=null;
    openTask=expanded?null:t.id;expandedTask=null;renderOverview();
    if(openTask)loadTask();
   }));
   if(expanded){
-   if(expandedTask?.task)row.append(taskDetails(expandedTask.task));
+   if(expandedTask?.task){
+    const mergeable=t.state==="passed"&&!t.integrated;
+    row.append(taskDetails(expandedTask.task,mergeable&&expandedTask.integration,mergeable&&expandedTask.integrationUnavailable));
+   }
    else if(expandedTask?.error){
     const retry=node("button","Retry task details");retry.type="button";retry.addEventListener("click",loadTask);
     row.append(node("p","Task details could not be loaded.","empty"),retry);
@@ -541,14 +694,16 @@ function renderPlanIndex(){
  const summaries=plans.map(plan=>({
   plan, passed:plan.tasks.filter(t=>t.state==="passed").length,
   blocked:plan.tasks.filter(t=>t.state==="blocked").length,
+  reverify:plan.tasks.filter(t=>t.state==="needs_reverify").length,
   awaiting:plan.tasks.filter(t=>t.state==="passed"&&t.integrated===false).length,
  }));
- summaries.sort((a,b)=>Number(Boolean(b.blocked||b.awaiting))-Number(Boolean(a.blocked||a.awaiting)));
- for(const {plan:p,passed,blocked,awaiting} of summaries){
+ summaries.sort((a,b)=>Number(Boolean(b.blocked||b.reverify||b.awaiting))-Number(Boolean(a.blocked||a.reverify||a.awaiting)));
+ for(const {plan:p,passed,blocked,reverify,awaiting} of summaries){
   const item=node("li");
   const reviewing=p.tasks.filter(task=>reviewStates.has(task.state)).length;
   const counts=[passed+" of "+p.tasks.length+" verified"];
   if(blocked)counts.push(blocked+" blocked");
+  if(reverify)counts.push(reverify+" awaiting re-verification");
   if(reviewing)counts.push(reviewing+" in review");
   if(awaiting)counts.push(awaiting+" awaiting integration");
   const button=disclosure("plan-"+p.id,p.goal||p.id,planLabel(p),counts.join(" · "),null,()=>openOverview(p.id));
@@ -566,7 +721,7 @@ function restoreDisclosureFocus(list,key){
  }
 }
 function renderPlanMembers(plan,members){
- const list=node("ul",undefined,"roster");
+ const list=node("ul",undefined,"roster"),earlier=node("ul",undefined,"roster");
  const coordinator=plan.coordinator;
  const assignments=new Map();
  for(const task of plan.tasks){
@@ -580,20 +735,30 @@ function renderPlanMembers(plan,members){
  }
  for(const raw of members){
   const member=normalMember(raw);
-  if(!member)continue;
+  if(!member||member.name.toLowerCase()==="coordinator")continue;
   const row=node("li"),head=node("div",undefined,"identity");
   const assignment=assignments.get(member.name);
   const status=member.status.toLowerCase();
   const label=member.status==="Running"?"Active":raw.archive_state==="archived"?"Archived":
-   status==="waiting"||completeStatuses.has(status)?"Standing by":member.status;
+   completeStatuses.has(status)?"Standing by":member.status;
   const title=node("strong",assignment?.task||member.name);
   title.title=member.name;
   head.append(title,pill(label));
   row.append(head,node("span",[assignment?.role||member.role,member.model,member.effort].filter(Boolean).join(" · "),"meta"));
-  list.append(row);
+  const detail=memberActivity(member);
+  if(detail)row.append(node("span",detail,"meta"));
+  (assignment?list:earlier).append(row);
  }
- const empty=members.length?[]:[node("p","No workers assigned yet.","meta")];
- byId("overview-members").replaceChildren(list,...empty);
+ const roster=byId("overview-members");
+ roster.replaceChildren(list);
+ if(!members.length)roster.append(node("p","No workers assigned yet.","meta"));
+ if(earlier.children.length){
+  const details=node("details",undefined,"overview-closed");
+  details.open=earlierMembersOpen;
+  details.addEventListener("toggle",()=>{if(details.isConnected)earlierMembersOpen=details.open;});
+  details.append(node("summary","Earlier members ("+earlier.children.length+")"),earlier);
+  roster.append(details);
+ }
 }
 function renderOverview(){
  const note=byId("overview-note"), retry=byId("overview-retry");
@@ -601,6 +766,7 @@ function renderOverview(){
  note.textContent=overviewError?(overview?"Overview refresh failed. Showing the last saved state.":"The plan overview could not be loaded."):"Loading overview…";
  retry.hidden=!overviewError;
  byId("overview-content").hidden=!overview;
+ byId("plan-messages").hidden=!overview;
  if(!overview)return;
  const {plan,members}=overview;
  byId("overview-goal").textContent=plan.goal||plan.id;
@@ -614,9 +780,17 @@ function renderOverview(){
  const taskArea=byId("overview-tasks");
  const focusKey=taskArea.contains(document.activeElement)?document.activeElement.dataset.disclosure:"";
  const frag=document.createDocumentFragment();
- const remaining=plan.tasks.filter(task=>!taskGroups.some(([,matches])=>matches(task)));
+ const topic=byId("topic"),selected=topic.value;
+ const topics=Array.from(new Set(plan.tasks.map(task=>task.topic).filter(Boolean))).sort((a,b)=>a.localeCompare(b));
+ if(topics.length!==topic.options.length-1||topics.some((value,i)=>topic.options[i+1].value!==value)){
+  topic.replaceChildren(new Option("All topics",""),...topics.map(value=>new Option(value,value)));
+  topic.value=topics.includes(selected)?selected:"";
+ }
+ byId("topic-filter").hidden=!topics.length;
+ const visibleTasks=topic.value?plan.tasks.filter(task=>task.topic===topic.value):plan.tasks;
+ const remaining=visibleTasks.filter(task=>!taskGroups.some(([,matches])=>matches(task)));
  for(const [label,matches] of [...taskGroups,["Other tasks",task=>remaining.includes(task)]]){
-  const entries=plan.tasks.filter(matches);
+  const entries=visibleTasks.filter(matches);
   if(!entries.length)continue;
   const section=node("section",undefined,"overview-group");
   if(label==="Integrated"){
@@ -644,7 +818,9 @@ function renderPlans(){
 function openOverview(id){
  planListScroll=window.scrollY;
  cancelView();
- openPlan=id;openTask=null;expandedTask=null;overview=null;overviewError=false;integratedOpen=false;
+ openPlan=id;openTask=null;expandedTask=null;reviewTrail=null;overview=null;overviewError=false;
+ integratedOpen=false;earlierMembersOpen=false;
+ byId("topic").value="";
  renderPlans();
  byId("overview-title").focus({preventScroll:true});
  window.scrollTo(0,0);
@@ -654,7 +830,7 @@ function openOverview(id){
 function backToPlans(){
  const focusKey="plan-"+openPlan;
  cancelView();
- openPlan=null;openTask=null;expandedTask=null;overview=null;
+ openPlan=null;openTask=null;expandedTask=null;reviewTrail=null;overview=null;
  renderPlans();
  restoreDisclosureFocus(byId("plans"),focusKey);
  window.scrollTo(0,planListScroll);
@@ -708,7 +884,8 @@ async function request(key,endpoint,params,apply,failed){
  }
 }
 function queryOptions(){
- return {q:$.search.value.trim(),member:$.member.value,direction:$.direction.value,all:$.allEvents.checked?1:null};
+ return {q:$.search.value.trim(),member:$.member.value,direction:$.direction.value,
+  plan_id:planFilter,all:$.allEvents.checked?1:null};
 }
 function mergeEvents(a,b){
  const bySeq=new Map([...a,...b].map(event=>[event.seq,event]));
@@ -770,6 +947,11 @@ function loadMembers(render=true){
   if(render){$.membersEmpty.hidden=false;$.membersEmpty.textContent="Members could not be loaded.";}
  });
 }
+function loadPlanOptions(){
+ return request("plan-options","plan-options",{},data=>{
+  updatePlanFilter(Array.isArray(data.plan_ids)?data.plan_ids.map(clean).filter(Boolean):[]);
+ });
+}
 function loadPlans(){
  return request("plans","plans",{},data=>{
   if(!bootstrapped)lastSeen=Math.max(lastSeen,data.latest_seq);
@@ -796,9 +978,18 @@ function loadPlan(){
 function loadTask(){
  if(!openPlan||!openTask)return;
  return request("task","task",{plan_id:openPlan,task_id:openTask},data=>{
-  expandedTask={task:normalTask(data.task)};renderOverview();
+  expandedTask={task:normalTask(data.task),integration:data.integration,
+   integrationUnavailable:data.integration_unavailable};renderOverview();
  },()=>{
   expandedTask={error:true};renderOverview();
+ });
+}
+function loadReviewHistory(trail){
+ if(!openPlan||!openTask||!reviewTrail)return;
+ return request("history","review-history",{plan_id:openPlan,task_id:openTask,before:trail.at(-1)},data=>{
+  reviewTrail={trail,page:data,error:false,open:new Set()};renderOverview();
+ },()=>{
+  reviewTrail.error=true;renderOverview();
  });
 }
 function loadGraph(){
@@ -897,7 +1088,15 @@ $.previousEdges.addEventListener("click",()=>pageConnections(Math.max(0,graphOff
 $.nextEdges.addEventListener("click",()=>{if(graphNext!==null)pageConnections(graphNext);});
 $.filtersToggle.addEventListener("click",()=>{
  setFiltersOpen($.filters.hidden);
- if(!$.filters.hidden)loadMembers(false);else abortRequest("names");
+ if(!$.filters.hidden){loadMembers(false);loadPlanOptions();}
+ else{abortRequest("names");abortRequest("plan-options");}
+});
+$.planFilter.addEventListener("change",()=>{
+ planFilter=$.planFilter.value;updatePlanFilter(planFilterIds);resetFeed();
+});
+byId("clear-plan-filter").addEventListener("click",()=>{
+ planFilter="";updatePlanFilter(planFilterIds);resetFeed();
+ $.search.focus();
 });
 $.search.addEventListener("input",()=>resetFeed(180));
 for(const control of [$.direction,$.member,$.allEvents])control.addEventListener("change",()=>resetFeed());
@@ -945,7 +1144,8 @@ async function connect(){
  disconnect();cancelView();
  if(isDemo){
   isDemo=false;bootstrapped=false;lastSeen=0;
-  feed=emptyFeed();plans=[];openPlan=null;openTask=null;expandedTask=null;
+  feed=emptyFeed();plans=[];openPlan=null;openTask=null;expandedTask=null;reviewTrail=null;
+  planFilter="";updatePlanFilter([]);
   graph=null;graphIndex=null;graphThrough=null;graphOffset=0;
  }
  statusMessage("Connecting to local board…");notice("");
@@ -969,8 +1169,10 @@ const sampleEvents=[
 function demoResponse(endpoint,params){
  const latest_seq=sampleEvents.length;
  if(endpoint==="plans")return {plans:samplePlans,latest_seq};
+ if(endpoint==="plan-options")return {plan_ids:samplePlans.map(plan=>plan.plan_id)};
  if(endpoint==="plan")return {plan:samplePlans[0],members:sampleMembers.slice(1),latest_seq};
  if(endpoint==="task")return {task:samplePlans[0].tasks.find(task=>task.id===params.get("task_id"))};
+ if(endpoint==="review-history")return {reports:[],next_before:null};
  if(endpoint==="members")return {members:sampleMembers,names:sampleMembers.map(member=>member.name),latest_seq};
  if(endpoint==="graph"){
   const index=params.has("index")?Number(params.get("index")):latest_seq;
@@ -983,10 +1185,11 @@ function demoResponse(endpoint,params){
   return {index,total:latest_seq,through:latest_seq,seq:index,created_at:items.at(-1)?.created_at,
    nodes,edges,connections:edges,connections_total:edges.length,next_offset:null};
  }
- const q=(params.get("q")||"").toLowerCase(),member=params.get("member"),direction=params.get("direction");
+ const q=(params.get("q")||"").toLowerCase(),member=params.get("member"),direction=params.get("direction"),
+  plan=params.get("plan_id");
  const after=Number(params.get("after")||0),before=Number(params.get("before")||latest_seq+1);
  const through=Number(params.get("through")??latest_seq);
- const matches=sampleEvents.filter(e=>e.content.toLowerCase().includes(q)&&
+ const matches=sampleEvents.filter(e=>(!plan||plan===samplePlans[0].plan_id)&&e.content.toLowerCase().includes(q)&&
   (!member||(direction!=="to"&&e.actor===member)||(direction!=="from"&&e.mentions.includes(member))));
  const events=matches.filter(e=>e.seq<=through&&e.seq>after&&e.seq<before);
  return {events,latest_seq,through,total:matches.filter(e=>e.seq<=through).length,
@@ -994,10 +1197,25 @@ function demoResponse(endpoint,params){
 }
 byId("back-plans").addEventListener("click",backToPlans);
 byId("overview-retry").addEventListener("click",loadPlan);
+byId("plan-messages").addEventListener("click",()=>{
+ if(!openPlan)return;
+ planFilter=openPlan;updatePlanFilter(planFilterIds);
+ $.search.value="";$.member.value="";$.direction.value="either";$.allEvents.checked=false;
+ setFiltersOpen(true);feed=emptyFeed();activate("board");
+ $.search.focus();loadMembers(false);loadPlanOptions();
+});
+byId("topic").addEventListener("change",()=>{
+ const active=overview?.plan.tasks.find(task=>task.id===openTask),topic=byId("topic").value;
+ if(active&&topic&&active.topic!==topic){
+  abortRequest("task");abortRequest("history");openTask=null;expandedTask=null;reviewTrail=null;
+ }
+ renderOverview();
+});
 $.retry.addEventListener("click",connect);
 $.demo.addEventListener("click",()=>{
  ++connectAttempt;disconnect();cancelView();isDemo=true;bootstrapped=false;lastSeen=0;
- feed=emptyFeed();plans=[];openPlan=null;openTask=null;expandedTask=null;
+ feed=emptyFeed();plans=[];openPlan=null;openTask=null;expandedTask=null;reviewTrail=null;
+ planFilter="";updatePlanFilter([]);
  graph=null;graphIndex=null;graphThrough=null;graphOffset=0;
  $.search.value="";$.member.value="";$.allEvents.checked=false;$.follow.checked=true;setFiltersOpen(false);
  statusMessage("Demo · external connections off");notice("Sample data only. This demo will not connect or send commands.",canConnect,false);
@@ -1006,12 +1224,15 @@ $.demo.addEventListener("click",()=>{
 document.addEventListener("visibilitychange",()=>{
  if(document.hidden){
   clearTimeout(refreshTimer);refreshTimer=null;
-  abortRequest("plans");abortRequest("plan");abortRequest("task");
- }else scheduleRefresh();
+  abortRequest("plans");abortRequest("plan");abortRequest("task");abortRequest("history");
+ }else {
+  scheduleRefresh();
+  if(activeTab==="plans"&&reviewTrail&&!reviewTrail.page)loadReviewHistory(reviewTrail.trail);
+ }
  updatePolling();
 });
 window.addEventListener("pagehide",()=>{
- suspended=true;++connectAttempt;disconnect();cancelView();
+ suspended=true;++connectAttempt;disconnect();cancelView();reviewTrail=null;
 });
 window.addEventListener("pageshow",event=>{
  if(event.persisted){suspended=false;if(!isDemo&&canConnect)connect();else refreshView();}

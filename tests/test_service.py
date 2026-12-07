@@ -9,6 +9,8 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, HTTPCookieProcessor, ProxyHandler
 
@@ -19,6 +21,59 @@ from http.server import ThreadingHTTPServer
 
 
 class ServiceTest(unittest.TestCase):
+    def test_wait_filters_events_does_not_hold_service_lock_and_releases_disconnect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = Engine(root / "board.db", root, mock_runner)
+            app = Service(engine, "owner", "view")
+            app.add_actor("worker-token", "builder")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def rpc(name, args, token="owner"):
+                return remote(server.server_port, token, "/rpc", {"name": name, "args": args})
+
+            def check_requests(expected):
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    with app.lock:
+                        if app.requests == expected:
+                            return
+                    time.sleep(.01)
+                self.fail(f"expected {expected} open requests, found {app.requests}")
+
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(rpc, "swarm_wait", {"since_seq": 0, "timeout_seconds": 5})
+                    check_requests(1)
+                    rpc("board_post", {"content": "ordinary discussion"})
+                    self.assertFalse(pending.done())
+                    engine.post("builder", ["coordinator"], "Needs a decision")
+                    reply = pending.result(timeout=2)
+                self.assertEqual([row["content"] for row in reply["events"]], ["Needs a decision"])
+                self.assertFalse(reply["timed_out"])
+                self.assertFalse(reply["has_more"])
+                self.assertTrue(rpc("swarm_wait", {"since_seq": reply["next_seq"], "timeout_seconds": 0})["timed_out"])
+                with self.assertRaisesRegex(RuntimeError, "coordinator action only"):
+                    rpc("swarm_wait", {"since_seq": 0}, "worker-token")
+
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                try:
+                    connection.request("POST", "/rpc",
+                                       json.dumps({"name": "swarm_wait", "args": {"since_seq": reply["next_seq"]}}),
+                                       {"Authorization": "Bearer owner", "Content-Type": "application/json"})
+                    check_requests(1)
+                finally:
+                    connection.close()
+                check_requests(0)
+            finally:
+                app.stop.set()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+                engine.close()
+
     def test_browser_cookie_keeps_two_checkouts_open(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)

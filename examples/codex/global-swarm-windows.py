@@ -25,7 +25,7 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_
 START_TIMEOUT = 17
 LEASE_INTERVAL = 20
 sys.path.insert(0, str(RUNTIME))
-from swarm import TOOLS, validate
+from swarm import COORDINATOR_TOOLS, TASK_LEVELS, TOOLS, validate
 
 
 class ServiceDraining(RuntimeError):
@@ -106,12 +106,18 @@ def start_service(repo, state):
     # Desktop installs change their versioned path on update. Only a user-selected
     # executable outside that managed directory pins the service to a file.
     pinned = ["--codex-executable", configured] if configured and not is_managed_codex(configured) else []
+    limits = []
+    for name in ("max_workers", "max_turns", "worker_timeout"):
+        if name in SETTINGS:
+            limits.extend(("--" + name.replace("_", "-"), str(SETTINGS[name])))
+    for level, seconds in SETTINGS.get("task_timeouts", {}).items():
+        limits.extend(("--task-timeout", f"{level}={seconds}"))
     log_path = state / "service.log"
     with log_path.open("wb") as log:
         process = subprocess.Popen(
             [str(PYTHON), str(RUNTIME / "swarm.py"), "--port", "0", "serve", "--repo", str(repo),
              "--db", str(state / "board.db"), "--owner-file", str(state / "coordinator.key"),
-             "--idle-seconds", "1800", *pinned,
+             "--idle-seconds", "1800", *pinned, *limits,
              "--codex-launcher", str(RUNTIME / "examples/codex/windows_launcher.py")],
             cwd=repo, env=GIT_ENV, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW,
@@ -137,6 +143,7 @@ def start_service(repo, state):
 
 def supervise():
     services = {}
+    vacant_since = None
     while True:
         for state, proc in tuple(services.items()):
             exit_code = proc.poll()
@@ -155,6 +162,12 @@ def supervise():
         previous = STATE_DIR / "LocalSwarm" / "start.json"
         if previous.is_file():
             requests.append(previous)
+        if services or requests:
+            vacant_since = None
+        elif vacant_since is None:
+            vacant_since = time.monotonic()
+        elif time.monotonic() - vacant_since >= 2:
+            return
         for request in requests:
             state = request.parent
             try:
@@ -214,15 +227,18 @@ def ensure_service(repo):
         error.unlink(missing_ok=True)
         write_json(state / "start.json", {"repo": str(repo)})
         scheduler = Path(os.environ["SystemRoot"]) / "System32" / "schtasks.exe"
-        subprocess.run([scheduler, "/Run", "/TN", TASK], capture_output=True, timeout=5,
-                       creationflags=subprocess.CREATE_NO_WINDOW)
         deadline = time.monotonic() + START_TIMEOUT
+        next_wake = 0
         while time.monotonic() < deadline:
             if error.exists():
                 raise RuntimeError(json.loads(error.read_text(encoding="utf-8"))["message"])
             saved = ready_service(repo, state)
             if saved is not None:
                 return saved
+            if time.monotonic() >= next_wake:
+                subprocess.run([scheduler, "/Run", "/TN", TASK], capture_output=True, timeout=5,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+                next_wake = time.monotonic() + 2
             time.sleep(.15)
         raise RuntimeError(f"Timed out starting the LocalSwarm service for {repo}.")
 
@@ -271,6 +287,19 @@ class ChatLease:
 
 
 def call_tool(repo, name, arguments, lease):
+    # Discovery and ordinary read calls never wake a sleeping checkout.
+    may_start = (name in ("swarm_plan", "swarm_spawn", "swarm_plan_amend", "swarm_resume")
+                 or name == "swarm_policy" and "coordinator" in arguments)
+    if not may_start:
+        state = project_state(repo)
+        target = connect(repo, state)
+        if target is None:
+            if name == "swarm_policy":
+                return {"running": False, "coordinator": None, "ceiling": None,
+                        "task_levels": TASK_LEVELS, "backends": ["codex", "mock"]}
+            raise RuntimeError("LocalSwarm is asleep. Explicitly open the board or preview the active coordinator route.")
+        lease.hold(target)
+        return post(*target, "/rpc", {"name": name, "args": arguments})["result"]
     for attempt in range(2):
         target = ensure_service(repo)
         try:
@@ -311,17 +340,18 @@ def bridge(cwd, lease):
             result = {"protocolVersion": version if version in supported else "2025-03-26",
                       "capabilities": {"tools": {"listChanged": False}},
                       "serverInfo": {"name": "localswarm-windows", "version": "1"},
-                      "instructions": "LocalSwarm operates on the Git checkout of this Codex chat. Use the active "
-                                      "chat's model and reasoning effort in the coordinator field of Codex submissions."}
+                      "instructions": "Use LocalSwarm only when the user explicitly requests it for this task. "
+                                      "It operates on this chat's checkout. Use the active chat's model and reasoning "
+                                      "effort in the coordinator field of Codex submissions."}
         elif method == "tools/list":
-            result = {"tools": [{"name": name, "description": description, "inputSchema": schema}
-                                for name, (description, schema) in TOOLS.items() if name != "swarm_report"]}
+            result = {"tools": [{"name": name, "description": TOOLS[name][0], "inputSchema": TOOLS[name][1]}
+                                for name in COORDINATOR_TOOLS]}
         elif method == "ping":
             result = {}
         elif method == "tools/call":
             try:
                 name = req["params"]["name"]
-                if name not in TOOLS or name == "swarm_report":
+                if name not in COORDINATOR_TOOLS:
                     raise ValueError("Unknown coordinator tool.")
                 arguments = req["params"].get("arguments", {})
                 validate(arguments, TOOLS[name][1])

@@ -71,6 +71,20 @@ class PlanServiceTest(unittest.TestCase):
                 preview = tool("swarm_merge", {"worker_name": task["worker"]})
                 self.assertEqual(preview["paths"], ["example.txt"])
                 self.assertEqual(preview["revision"], task["revision"])
+                self.assertTrue(preview["ready"])
+                dirty = repo / "operator-notes.txt"
+                try:
+                    dirty.write_text("fixture")
+                    dirty_preview = tool("swarm_merge", {"worker_name": task["worker"]})
+                    self.assertEqual(dirty_preview["paths"], preview["paths"])
+                    self.assertFalse(dirty_preview["ready"])
+                    self.assertEqual(dirty_preview["blocker"], "target worktree is not clean")
+                    with self.assertRaisesRegex(RuntimeError, "target worktree is not clean"):
+                        remote(server.server_port, "operator", "/operator-merge",
+                               {"worker": task["worker"], "revision": task["revision"],
+                                "base_revision": preview["base_revision"]})
+                finally:
+                    dirty.unlink(missing_ok=True)
                 remote(server.server_port, "operator", "/operator-merge",
                        {"worker": task["worker"], "revision": task["revision"],
                         "base_revision": preview["base_revision"]})

@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from engine import Engine
 from orchestrator import Orchestrator
@@ -139,20 +140,26 @@ class OrchestratorTest(unittest.TestCase):
         self.orch.create("p", [item("second", dependencies=["first"]), item("first")])
         self.pump(lambda: self.task("first")["status"] == "passed")
         self.assertEqual(self.task("second")["status"], "pending")
+        dispatched = threading.Event()
+
+        def observe_dispatch(req):
+            if "task_id=second;" in req["brief"]:
+                dispatched.set()
+            return self.runner(req)
+
+        self.eng.runner = observe_dispatch
         app = Service(self.eng, "owner", "view", orchestrator=self.orch, archive_days=0)
         thread = threading.Thread(target=app.schedule)
         thread.start()
         try:
             git(self.repo, "merge", "--ff-only", self.task("first")["revision"])
-            deadline = time.monotonic() + 4
-            while time.monotonic() < deadline and self.task("second")["status"] != "passed":
-                time.sleep(.02)
-            self.assertEqual(self.task("second")["status"], "passed")
+            self.assertTrue(dispatched.wait(4), "external HEAD must dispatch the dependent worker")
             self.assertFalse(app.scheduler_failed)
         finally:
             app.stop.set()
             self.eng.changed.set()
             thread.join()
+        self.pump(lambda: self.task("second")["status"] == "passed")
 
     def test_rework_restart_and_duplicate_reports(self):
         self.orch.create("p", [item("redo")])
@@ -202,6 +209,97 @@ class OrchestratorTest(unittest.TestCase):
         self.orch = Orchestrator(self.root / "plan.sqlite", self.eng)
         self.assertEqual(self.orch.tick(), [])
         self.assertEqual(len(self.eng.members()), 2)
+
+    def test_parallel_integration_reverifies_each_new_base_without_reimplementing(self):
+        self.orch.create("p", [item("first"), item("second"), item("third")])
+        self.pump(lambda: all(t["status"] == "passed" for t in self.orch.summary("p")["tasks"]))
+        original = {t["id"]: t for t in self.orch.summary("p")["tasks"]}
+        self.orch.merge(worker_name=original["first"]["worker"], revision=original["first"]["revision"],
+                        base_revision=git(self.repo, "rev-parse", "HEAD"))
+        for task_id in ("second", "third"):
+            source = original[task_id]["revision"]
+            self.pump(lambda: self.task(task_id)["status"] == "passed" and self.task(task_id)["revision"] != source
+                      and self.task(task_id)["candidate_base"] == git(self.repo, "rev-parse", "HEAD"))
+            task = self.task(task_id)
+            self.assertEqual(task["source_revision"], source)
+            self.assertEqual(task["attempt"], 1)
+            with self.assertRaises(ValueError):
+                self.orch.merge(task["worker"], source, task["candidate_base"])
+            review = self.orch.integration_preview(task["worker"])
+            self.assertEqual(review["paths"], [task_id + ".txt"])
+            self.assertIn(task_id + ".txt", review["stat"])
+            self.orch.merge(task["worker"], review["revision"], review["base_revision"])
+        self.assertTrue(all(t["integrated"] for t in self.orch.summary("p")["tasks"]))
+        self.assertEqual(sorted((task, attempt) for task, role, attempt in self.seen if role == "implementation"),
+                         [("first", 1), ("second", 1), ("third", 1)])
+        original_verdicts = {r["verdict"] for r in self.orch.review_history("p", "third")["reports"]
+                             if r["revision"] == original["third"]["revision"]}
+        self.assertEqual(original_verdicts, {"ready", "pass"})
+
+    def test_reverify_blocks_path_conflict_preserving_original(self):
+        self.orch.create("p", [item("first")])
+        self.pump(lambda: self.task("first")["status"] == "passed")
+        original = self.task("first")
+        (self.repo / "first.txt").write_text("external change")
+        git(self.repo, "add", "--", "first.txt")
+        git(self.repo, "commit", "-m", "external")
+        self.pump(lambda: self.task("first")["status"] == "blocked")
+        self.assertIn("first.txt", self.task("first")["evidence"])
+        self.assertEqual(self.task("first")["source_revision"], original["revision"])
+        self.assertEqual(self.task("first")["attempt"], 1)
+        self.assertEqual(self.seen, [("first", "implementation", 1), ("first", "verifier", 1)])
+
+    def test_restart_resumes_prepared_candidate_journal(self):
+        self.orch.create("p", [item("first")])
+        self.pump(lambda: self.task("first")["status"] == "passed")
+        (self.repo / "external.txt").write_text("external")
+        git(self.repo, "add", "--", "external.txt")
+        git(self.repo, "commit", "-m", "external")
+        self.orch.tick()
+        self.assertEqual(self.task("first")["status"], "needs_reverify")
+        original_prepare = self.orch.integration.prepare
+
+        def prepare_then_crash(job, member):
+            original_prepare(job, member)
+            raise KeyboardInterrupt
+
+        with patch.object(self.orch.integration, "prepare", prepare_then_crash):
+            with self.assertRaises(KeyboardInterrupt):
+                self.orch.tick()
+        job = self.orch._db.execute("SELECT * FROM candidates").fetchone()
+        candidate = git(self.repo, "rev-parse", job["ref"])
+        self.assertIsNone(job["revision"])
+        self.orch.close()
+        self.orch = Orchestrator(self.root / "plan.sqlite", self.eng)
+        self.pump(lambda: self.task("first")["status"] == "passed")
+        self.assertEqual(self.task("first")["revision"], candidate)
+        self.assertEqual(self.orch._db.execute("SELECT count(*) FROM candidates").fetchone()[0], 1)
+
+    def test_amendment_replays_and_cancel_blocks_dependency(self):
+        self.orch.create("p", [item("first")])
+        added = item("second", dependencies=["first"]) | {"topic": "Delivery"}
+        amendments = {"first": ["also.txt"]}
+        response = self.orch.amend("p", 1, "amend-1", [added], amendments, None)
+        self.assertEqual(response["revision_no"], 2)
+        self.assertEqual(response["tasks"][0]["allowed_paths"], ["also.txt", "first.txt"])
+        self.assertEqual(response["tasks"][1]["topic"], "Delivery")
+        self.orch.tick()
+        self.orch.cancel("p", "first")
+        self.orch.tick()
+        self.assertEqual(self.task("first")["status"], "canceled")
+        self.assertTrue(self.eng.is_cancelled(self.task("first")["worker"]))
+        self.assertEqual(self.task("second")["status"], "blocked")
+        self.assertEqual(self.orch.amend("p", 1, "amend-1", [added], amendments, None), response)
+        with self.assertRaisesRegex(ValueError, "current revision"):
+            self.orch.amend("p", 1, "amend-2", [item("third")], {}, None)
+        events = self.orch.outbox()
+        self.assertEqual(sum(event["status"] == "plan_amended" for event in events), 1)
+        self.orch.ack_outbox([event["key"] for event in events])
+        self.assertEqual(self.orch.outbox(), [])
+        self.orch.close()
+        self.orch = Orchestrator(self.root / "plan.sqlite", self.eng)
+        self.assertEqual(self.orch.tick(), [])
+        self.assertTrue(self.eng.is_cancelled(self.task("first")["worker"]))
 
 
 if __name__ == "__main__":

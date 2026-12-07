@@ -1,7 +1,6 @@
 from pathlib import Path
 import subprocess
 import tempfile
-import time
 import unittest
 
 from budget import Budget, EFFORTS
@@ -145,14 +144,11 @@ class BudgetTest(unittest.TestCase):
                              "tasks": [task], "coordinator": ASTRA})
                 plans.tick()
                 del catalog.available[SOL["model"]]
-                deadline = time.monotonic() + 3
-                while time.monotonic() < deadline:
-                    engine.tick()
-                    plans.tick()
-                    result = plans.summary("docs")
-                    if result["status"] == "blocked":
-                        break
-                    time.sleep(.01)
+                worker, = engine.tick()["launched"]
+                engine._active[worker][1].result(timeout=3)
+                engine.tick()
+                plans.tick()
+                result = plans.summary("docs")
                 self.assertEqual(result["status"], "blocked")
                 outcome = result["tasks"][0]
                 self.assertEqual(outcome["attempt"], 1)

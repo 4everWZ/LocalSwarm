@@ -73,6 +73,8 @@ Start the service with your target Git checkout and a private state directory **
 
 Try: “Use the Swarm MCP tools to split this change into independent tasks, give each worker its own paths and acceptance criteria, and report what the verifier found.” Choose a read-only client session if you want a coordination-only role; adding an MCP server or shortcut doesn't change the client's permissions.
 
+Use LocalSwarm explicitly for each task, for example with `$swarm` in Codex. With the Windows user-level bridge, loading the MCP tool list and checking an asleep checkout leave its service stopped. Preview the route with the active coordinator settings, start authorized work, or open a repository from the LocalSwarm board picker to wake it. The on-demand supervisor exits when it has no checkout services or startup requests.
+
 ### Run actual models
 
 The backend is `mock` unless you select another one. For a Codex coordinator, add a launcher to the service command.
@@ -112,15 +114,21 @@ The [bundled routing policy](routing-policy.json) defines model tiers. Use `--ro
 
 The service uses the authenticated [Codex model catalog](https://learn.chatgpt.com/docs/app-server#list-models-modellist) for available models and supported efforts. Run the catalog and worker under the same provider account. On Windows, the service discovers the current Codex Desktop CLI under `%LOCALAPPDATA%\OpenAI\Codex\bin` and checks again on each dispatch. `--codex-executable PATH` explicitly pins a CLI. A custom `LOCALSWARM_CODEX_EXE` takes precedence over Desktop discovery, and `PATH` is the fallback. The bundled Windows launcher uses the CLI that the service used to validate the assignment.
 
-Plans and workers keep the coordinator budget and assignments saved at submission. Later changes in the active chat affect subsequent submissions. A resumed worker or retried task uses its pinned route. If that route becomes unavailable, the coordinator receives a blocker. To run records created before budget snapshots, start the service with the applicable legacy fixed ceiling.
+Plans and workers keep the coordinator budget and assignments saved at submission. Ordinary mentions and automatic attempts use the saved route. If it becomes unavailable, the coordinator receives a blocker. For an explicit recovery, use `swarm_resume` with either `worker_name` to continue a paused Codex session or `plan_id` and `task_id` to add an attempt to a blocked task. Pass the current `coordinator` budget and any model or effort overrides. Verifier overrides are available for a new task attempt. The limit is five implementation attempts per task. To run records created before budget snapshots, start the service with the applicable legacy fixed ceiling.
+
+Set `--max-workers`, `--max-turns` and `--worker-timeout` on `serve`. Defaults are 4 concurrent workers, 8 turns per member and 300 seconds per turn. Repeat `--task-timeout LEVEL=SECONDS` for individual task levels. In the Windows user-level `global-settings.json`, the corresponding keys are `max_workers`, `max_turns`, `worker_timeout` and a `task_timeouts` object keyed by task level. A new assignment saves its resolved timeout.
 
 ### Board communication
 
 Workers use `board_post` with `@name` to hand work between peers. `@plan:<plan-id>` routes to the current members of another plan on the same service. `@coordinator` sends a decision or blocker to the main chat's `swarm_inbox`. The main chat uses `swarm_status` with `compact: true` for progress and verification.
 
+When the coordinator is waiting, call `swarm_wait` with `since_seq` (0 for the first call), an optional `plan_id`, and optional `timeout_seconds` up to 25. Continue with the returned `next_seq`. It returns coordinator messages and key plan changes in sequence. `swarm_members` exposes the same runtime states shown on the board. The scheduler reports closed waiting cycles, unavailable recipients and exhausted turn budgets.
+
 Open the private board URL for the checkout. **Board** shows recent messages, assignments, results, and blockers. Search or filter by member to find earlier messages, and use **Filters → All events** to include routine scheduler and plan activity. **Follow** advances the feed when you are at the latest message. Select a message to expand it.
 
-**Members** shows current roles, model settings, and status. Select a member to filter the Board to messages from or to them. **Plans** lists the repository's plans. Open one for its **Overview**, which shows the goal, progress, blockers, tasks in review, and tasks awaiting integration. The plan's roster shows member activity separately. Open a task for its dependencies, acceptance criteria, and review evidence. **Graph** has the mention timeline and replay controls. Replay leaves the other tabs live.
+**Members** shows current roles, model settings, and status. Select a member to filter the Board to messages from or to them. **Plans** lists the repository's plans. Open one for its **Overview**, with separate groups for blockers, tasks awaiting re-verification, tasks in review, and tasks awaiting integration. The roster shows member activity separately. Use the plan's message link to open its Board feed, or add `plan_id` to `board_read`. Plan, member and search filters can be combined. Open a task for evidence, candidate changes and the terminal integration command when ready. **Graph** has the mention timeline and replay controls.
+
+Use `swarm_plan_amend` with the current plan revision and a unique `request_id` to append tasks or extend allowed paths for a future attempt. Pass path changes as `allowed_paths: [{"task_id":"example","paths":["new/path"]}]`. An optional task `topic` groups work by deliverable in Overview. Use `swarm_cancel` with `worker_name` for a manual member, or `plan_id` and `task_id` for a plan task. Cancellation retains the worktree and saved evidence.
 
 The board loads messages in pages of 50 and holds up to five pages. Search and member filters cover the saved history. Reopening the board loads the latest messages. An open board keeps its repository service running while the connection is live.
 
@@ -168,5 +176,7 @@ python3 swarm.py merge "$WORKER" --revision "$WORKER_SHA" --base-revision "$BASE
 ```
 
 Enter the operator code printed at service startup. The operation requires a clean target, the expected base and worker revisions, and allowlisted paths across the commits. It only fast-forwards; models don't receive the operator code.
+
+When the target advances, LocalSwarm can replay a disjoint implementation on the new base in an isolated worktree and dispatch a fresh pinned verifier. The original evidence stays in the task history. The preview becomes available after the new candidate passes. Overlapping changes or an unprovable base surface as blockers for the coordinator.
 
 See [Design and provider references](DESIGN.md) for the event model, isolation boundaries, and test command.

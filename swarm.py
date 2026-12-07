@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
+import socket
 import sys
 import threading
 import time
@@ -33,13 +35,16 @@ STRS = {"type": "array", "maxItems": 50, "items": STR}
 COORDINATOR = schema({"model": STR, "reasoning_effort": STR}, ("model", "reasoning_effort"))
 TASK_LEVEL = {"enum": list(TASK_LEVELS)}
 MODEL_TIER = {"enum": list(MODEL_TIERS)}
+SEQ = {"type": "integer", "minimum": 0}
+RESUME_ROUTE = {"model": STR, "reasoning_effort": STR, "model_tier": MODEL_TIER}
 TASK = schema({"id": STR, "dependencies": STRS, "role": STR,
                "backend": {"enum": ["mock", "codex", "claude"]}, "model": STR,
                "allowed_paths": STRS, "criterion": STR,
                "task_level": TASK_LEVEL, "model_tier": MODEL_TIER, "verifier_model_tier": MODEL_TIER,
                "reasoning_effort": STR, "verifier_reasoning_effort": STR,
                "max_attempts": {"type": "integer", "minimum": 1, "maximum": 5},
-               "verifier_backend": {"enum": ["mock", "codex", "claude"]}, "verifier_model": STR},
+               "verifier_backend": {"enum": ["mock", "codex", "claude"]}, "verifier_model": STR,
+               "topic": {"type": "string", "maxLength": 120}},
               ("id", "dependencies", "role", "backend", "allowed_paths", "criterion"))
 TOOLS = {
     "swarm_plan": ("Create a dependency plan for the authorized local work.",
@@ -48,6 +53,25 @@ TOOLS = {
                           ("plan_id", "goal", "tasks"))),
     "swarm_status": ("Read one plan and its task evidence, or all plans.",
                      schema({"plan_id": STR, "compact": {"type": "boolean"}})),
+    "swarm_members": ("Read member activity, models, and waiting state.",
+                      schema({"plan_id": STR})),
+    "swarm_wait": ("Wait for actionable coordinator events, optionally for one plan.",
+                   schema({"since_seq": SEQ, "plan_id": STR,
+                           "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 25}},
+                          ("since_seq",))),
+    "swarm_cancel": ("Cancel a manual member by name or an unintegrated plan task by plan and task ID.",
+                     schema({"worker_name": STR, "plan_id": STR, "task_id": STR})),
+    "swarm_resume": ("Resume a paused Codex member, or start another attempt of a blocked plan task.",
+                     schema({"worker_name": STR, "plan_id": STR, "task_id": STR,
+                             "coordinator": COORDINATOR, **RESUME_ROUTE,
+                             **{"verifier_" + key: value for key, value in RESUME_ROUTE.items()}})),
+    "swarm_plan_amend": ("Append tasks or extend allowed paths for future attempts of a plan.",
+                         schema({"plan_id": STR, "expected_revision": SEQ, "request_id": STR,
+                                 "coordinator": COORDINATOR,
+                                 "tasks": {"type": "array", "maxItems": 64, "items": TASK},
+                                 "allowed_paths": {"type": "array", "items": schema(
+                                     {"task_id": STR, "paths": STRS}, ("task_id", "paths"))}},
+                                ("plan_id", "expected_revision", "request_id"))),
     "swarm_policy": ("Read the optional service ceiling or preview routes for the active Codex coordinator.",
                      schema({"coordinator": COORDINATOR})),
     "swarm_inbox": ("Read a bounded page of board messages addressed to you, excluding routine run output.",
@@ -66,14 +90,16 @@ TOOLS = {
                             "review_worker": STR, "review_revision": STR},
                            ("name", "role", "brief", "allowed_paths"))),
     "board_post": ("Post as the authenticated actor. Mention @name, @coordinator or @plan:<plan-id>.",
-                   schema({"mentions": STRS, "content": STR, "status": {"enum": ["waiting", "done"]}},
+                   schema({"mentions": STRS, "content": STR, "plan_id": STR, "status": {"enum": ["waiting", "done"]}},
                           ("content",))),
     "board_read": ("Read detailed board events in sequence order. Use actor and limit to focus a lookup.",
-                   schema({"since_seq": {"type": "integer", "minimum": 0}, "actor": STR,
+                   schema({"since_seq": SEQ, "actor": STR, "plan_id": STR,
                            "limit": {"type": "integer", "minimum": 1, "maximum": 100}})),
     "swarm_merge": ("Preview integration. An operator must separately approve the exact revision.",
                     schema({"worker_name": STR}, ("worker_name",))),
 }
+WORKER_TOOLS = ("board_post", "board_read", "swarm_inbox", "swarm_status", "swarm_report")
+COORDINATOR_TOOLS = tuple(name for name in TOOLS if name != "swarm_report")
 
 
 def validate(data, spec):
@@ -109,6 +135,7 @@ def validate(data, spec):
 class Service:
     def __init__(self, engine, owner, browser, backends=("mock",), operator=None, orchestrator=None,
                  budget=None, policy=None, catalog=None, *, idle_seconds=0, archive_days=7,
+                 worker_timeout=300, task_timeouts=None,
                  clock=time.monotonic):
         self.engine, self.orchestrator = engine, orchestrator
         self.owner, self.browser, self.operator = owner, browser, operator
@@ -122,6 +149,8 @@ class Service:
         self.stop = threading.Event()
         self.idle_seconds = idle_seconds
         self.archive_retention = archive_days * 86400
+        self.worker_timeout = worker_timeout
+        self.task_timeouts = dict(task_timeouts or {})
         self.clock = clock
         self.idle_since = None
         self.leases = {}
@@ -181,6 +210,9 @@ class Service:
         with self.actor_lock:
             return self.actors.get(token)
 
+    def timeout_for_level(self, level):
+        return self.task_timeouts.get(level, self.worker_timeout)
+
     def coordinator_budget(self, args):
         supplied = args.get("coordinator")
         if supplied is None:
@@ -221,6 +253,7 @@ class Service:
             task.setdefault("verifier_model", task["model"] if task["verifier_backend"] == task["backend"]
                             and task.get("verifier_model_tier", "auto") == "auto" else "default")
             level = task.get("task_level", "standard")
+            task["timeout"] = self.timeout_for_level(level)
             for prefix in ("", "verifier_"):
                 model, effort = self.route(task[prefix + "backend"], task[prefix + "model"],
                                            task.get(prefix + "reasoning_effort"), level,
@@ -256,7 +289,7 @@ class Service:
             if replay is not None:
                 return replay
             result = self.orchestrator.create(plan_id, routed, goal, coordinator=snapshot, request=request)
-            self.engine.post("coordinator", [], f"Plan {plan_id} submitted", "plan")
+            self.publish_plan_events()
             return result
 
     def spawn_worker(self, args):
@@ -273,7 +306,98 @@ class Service:
         with self.lock:
             return self.engine.spawn(args["name"], args["role"], args["brief"], args["allowed_paths"], backend, model,
                                      reasoning_effort=effort, coordinator=self.budget_record(coordinator),
+                                     timeout=self.timeout_for_level(args.get("task_level", "standard")),
                                      review_worker=args.get("review_worker"), review_revision=args.get("review_revision"))
+
+    def amend_plan(self, args):
+        if self.orchestrator is None:
+            raise ValueError("plan service unavailable")
+        tasks = args.get("tasks", [])
+        paths = {}
+        for patch in args.get("allowed_paths", []):
+            if patch["task_id"] in paths:
+                raise ValueError("duplicate task in allowed_paths")
+            paths[patch["task_id"]] = patch["paths"]
+        if not tasks and not paths:
+            raise ValueError("amendment requires tasks or allowed paths")
+        roles = [(task["backend"], task.get("model", "default")) for task in tasks]
+        roles.extend((task.get("verifier_backend", task["backend"]), task.get("verifier_model", "default"))
+                     for task in tasks)
+        codex = [model for backend, model in roles if backend == "codex"]
+        budget = self.coordinator_budget(args) if codex else None
+        snapshot = self.budget_record(budget)
+        request = {"tasks": tasks, "allowed_paths": paths, "coordinator": snapshot}
+        plan_id, expected, request_id = args["plan_id"], args["expected_revision"], args["request_id"]
+        with self.lock:
+            previous = self.orchestrator.replay_amendment(plan_id, expected, request_id, request)
+            if previous is not None:
+                return previous
+        models = self.codex_models(budget, codex) if codex else None
+        routed = self.plan_tasks(tasks, budget, models)
+        with self.lock:
+            result = self.orchestrator.amend(plan_id, expected, request_id, routed, paths, snapshot, request=request)
+            self.publish_plan_events()
+            return result
+
+    @staticmethod
+    def task_target(args):
+        worker = args.get("worker_name")
+        plan, task = args.get("plan_id"), args.get("task_id")
+        if not (worker and plan is None and task is None or worker is None and plan and task):
+            raise ValueError("provide either worker_name or both plan_id and task_id")
+        return worker, plan, task
+
+    def resume(self, args):
+        worker, plan, task = self.task_target(args)
+        budget = self.coordinator_budget(args)
+        with self.lock:
+            if worker:
+                member = next((item for item in self.engine.members() if item["name"] == worker), None)
+                if member is None or member["backend"] != "codex":
+                    raise ValueError("resume by member requires an existing Codex member")
+                if any(key.startswith("verifier_") for key in args):
+                    raise ValueError("provide model settings directly for a named member")
+                level = "standard"
+                if self.orchestrator and (owner := self.orchestrator.task_for_actor(worker)):
+                    self.orchestrator.validate_resume_member(worker)
+                    tasks = self.orchestrator.summary(owner[0])["tasks"]
+                    detail = next(item for item in tasks if item["id"] == owner[1])
+                    if detail["status"] not in ("blocked", "implementing", "verifying", "needs_reverify"):
+                        raise ValueError("the task is not resumable")
+                    if worker not in (detail["worker"], detail["verifier"]):
+                        raise ValueError("member belongs to an earlier attempt or review")
+                    level = detail.get("task_level", level)
+                model = args.get("model", "default")
+                models = self.codex_models(budget, (model,))
+                model, effort = self.route("codex", model, args.get("reasoning_effort"), level,
+                                           args.get("model_tier", "auto"), budget, models)
+                result = self.engine.resume(worker, model, effort, self.budget_record(budget))
+                if self.orchestrator:
+                    self.orchestrator.resume_member(worker)
+                    self.publish_plan_events()
+                return result
+            if self.orchestrator is None:
+                raise ValueError("plan service unavailable")
+            tasks = self.orchestrator.summary(plan)["tasks"]
+            detail = next((item for item in tasks if item["id"] == task), None)
+            if detail is None or detail["status"] != "blocked":
+                raise ValueError("only a blocked task can start another attempt")
+            explicit = [args.get(prefix + "model", "default") for prefix in ("", "verifier_")
+                        if detail[prefix + "backend"] == "codex"]
+            models = self.codex_models(budget, explicit) if explicit else None
+            routing = {}
+            level = detail.get("task_level", "standard")
+            for prefix in ("", "verifier_"):
+                backend = detail[prefix + "backend"]
+                model = args.get(prefix + "model", "default" if backend == "codex" else detail[prefix + "model"])
+                model, effort = self.route(backend, model, args.get(prefix + "reasoning_effort"), level,
+                                           args.get(prefix + "model_tier", "auto"), budget if explicit else None, models)
+                routing[prefix + "model"] = model
+                if effort is not None:
+                    routing[prefix + "reasoning_effort"] = effort
+            result = self.orchestrator.retry_task(plan, task, routing, self.budget_record(budget) if explicit else None)
+            self.publish_plan_events()
+            return result
 
     def preview_policy(self, args):
         coordinator = self.coordinator_budget(args)
@@ -329,11 +453,43 @@ class Service:
                 targets.append(name)
         return targets
 
-    def tool(self, actor, name, args):
+    def integration_preview(self, worker_name):
+        with self.lock:
+            if self.orchestrator is not None:
+                review = self.orchestrator.integration_preview(worker_name)
+            else:
+                review = self.engine.preview_merge(worker_name)
+            blocker = self.engine.integration_blocker(review["base_revision"])
+            return {**review, "ready": blocker is None, "blocker": blocker}
+
+    def members(self, plan_id=None):
+        with self.lock:
+            names = None
+            if plan_id is not None:
+                if self.orchestrator is None:
+                    raise ValueError("plan service unavailable")
+                self.orchestrator.summary(plan_id, compact=True)
+                names = [member["name"] for member in self.engine.members() if member["plan_id"] == plan_id]
+            members = self.engine.member_summary(names=names)
+            if plan_id is None and (members or self.engine.read(0, actor="coordinator", limit=1)):
+                members.insert(0, {"name": "coordinator", "role": "coordinator", "status": "coordinating",
+                                   "active": False, "waiting_on": [], "last_message": None})
+            return members
+
+    def publish_plan_events(self):
+        if self.orchestrator is not None:
+            keys = []
+            for event in self.orchestrator.outbox():
+                self.engine.publish_plan_event(event["key"], event["plan_id"], event["content"], event["status"])
+                keys.append(event["key"])
+            if keys:
+                self.orchestrator.ack_outbox(keys)
+
+    def tool(self, actor, name, args, *, disconnected=None):
         if name not in TOOLS:
             raise ValueError("unknown tool")
         validate(args, TOOLS[name][1])
-        if name in ("swarm_spawn", "swarm_merge", "swarm_plan") and actor != "coordinator":
+        if name not in WORKER_TOOLS and actor != "coordinator":
             raise PermissionError("coordinator action only")
         if name == "swarm_plan":
             return self.submit_plan(args)
@@ -341,9 +497,37 @@ class Service:
             return self.spawn_worker(args)
         if name == "swarm_policy":
             return self.preview_policy(args)
+        if name == "swarm_plan_amend":
+            return self.amend_plan(args)
+        if name == "swarm_members":
+            return self.members(args.get("plan_id"))
+        if name == "swarm_wait":
+            if args.get("plan_id"):
+                with self.lock:
+                    if self.orchestrator is None:
+                        raise ValueError("plan service unavailable")
+                    self.orchestrator.summary(args["plan_id"], compact=True)
+            return self.engine.wait_for_events(args["since_seq"], plan_id=args.get("plan_id"),
+                                               timeout=args.get("timeout_seconds", 25),
+                                               stopped=lambda: self.stop.is_set() or bool(disconnected and disconnected()))
+        if name == "swarm_resume":
+            return self.resume(args)
         with self.lock:
             if name in ("swarm_status", "swarm_report") and self.orchestrator is None:
                 raise ValueError("plan service unavailable")
+            if name == "swarm_cancel":
+                worker, plan, task = self.task_target(args)
+                if worker:
+                    if worker.startswith("plan-"):
+                        raise ValueError("use plan_id and task_id for a plan member")
+                    return self.engine.cancel(worker)
+                if self.orchestrator is None:
+                    raise ValueError("plan service unavailable")
+                result = self.orchestrator.cancel(plan, task)
+                self.publish_plan_events()
+                return result
+            if name in ("swarm_report", "board_post") and actor != "coordinator" and self.engine.is_cancelled(actor):
+                raise PermissionError("member was cancelled")
             if name == "swarm_status":
                 if args.get("plan_id"):
                     return self.orchestrator.summary(args["plan_id"], compact=args.get("compact", False))
@@ -357,17 +541,27 @@ class Service:
                                                            args["evidence"])
                 result = self.orchestrator.report(args["plan_id"], args["task_id"], actor, revision,
                                                   args["verdict"], args["evidence"])
-                if not result.get("duplicate"):
-                    self.engine.post(actor, [], f"Plan {args['plan_id']}/{args['task_id']}: {args['verdict']}", "plan")
+                self.publish_plan_events()
                 return {**result, "revision": revision}
             if name == "board_post":
                 if actor == "coordinator" and args.get("status") is not None:
                     raise ValueError("coordinator has no scheduling status")
-                return self.engine.post(actor, self.mention_targets(args.get("mentions", [])), args["content"],
-                                        args.get("status"))
+                mentions = args.get("mentions", [])
+                plans = {m.removeprefix("@").removeprefix("plan:") for m in mentions
+                         if m.removeprefix("@").startswith("plan:")}
+                if args.get("plan_id"):
+                    if self.orchestrator is None:
+                        raise ValueError("plan service unavailable")
+                    self.orchestrator.summary(args["plan_id"], compact=True)
+                    if actor != "coordinator" and self.orchestrator.plan_for_actor(actor) != args["plan_id"]:
+                        raise PermissionError("member does not belong to this plan")
+                    plans.add(args["plan_id"])
+                return self.engine.post(actor, self.mention_targets(mentions), args["content"],
+                                        args.get("status"), plan_ids=plans)
             if name == "board_read":
-                return self.engine.read(args.get("since_seq", 0), actor=args.get("actor"), limit=args.get("limit"))
-            return self.engine.preview_merge(args["worker_name"])
+                return self.engine.read(args.get("since_seq", 0), actor=args.get("actor"), limit=args.get("limit"),
+                                        plan_id=args.get("plan_id"))
+            return self.integration_preview(args["worker_name"])
 
     def schedule(self, shutdown=None):
         last_head = None
@@ -388,9 +582,8 @@ class Service:
                     if needs_tick:
                         if self.orchestrator:
                             with self.orchestrator.git_view(refresh=False):
-                                for row in self.orchestrator.tick():
-                                    self.engine.post("operator", [],
-                                                     f"{row['plan_id']}/{row['task_id']}: {row['status']}", "plan")
+                                self.orchestrator.tick()
+                                self.publish_plan_events()
                         self.engine.tick()
                         needs_tick = False
                     if self.orchestrator and self.archive_retention and now >= next_archive:
@@ -562,9 +755,11 @@ def make_handler(app):
                         raise ValueError("exact reviewed commit hash required")
                     with app.lock:
                         if app.orchestrator:
-                            app.orchestrator.require_merge_ready(data["worker"], data["revision"])
-                        result = app.engine.merge(data["worker"], expected_revision=data["revision"],
-                                              expected_base_revision=data["base_revision"])
+                            result = app.orchestrator.merge(data["worker"], data["revision"], data["base_revision"])
+                            app.publish_plan_events()
+                        else:
+                            result = app.engine.merge(data["worker"], expected_revision=data["revision"],
+                                                      expected_base_revision=data["base_revision"])
                 elif self.path == "/lease":
                     result = app.lease(data)
                 elif self.path == "/archive-status":
@@ -574,12 +769,23 @@ def make_handler(app):
                         eligible = app.orchestrator.archive_candidates() if app.orchestrator else {}
                         result = app.engine.maintain_worktrees(eligible, time.time(), app.archive_retention, dry_run=True)
                 else:
-                    result = app.tool(actor, data.get("name"), data.get("args", {}))
+                    result = app.tool(actor, data.get("name"), data.get("args", {}),
+                                      disconnected=self.disconnected)
                 return self.send(200, {"result": result})
+            except (ConnectionError, TimeoutError):
+                return
             except PermissionError as e:
                 return self.send(403, {"error": str(e)})
             except (ValueError, KeyError, RuntimeError, TypeError, OSError) as e:
                 return self.send(400, {"error": str(e)[:500]})
+
+        def disconnected(self):
+            # An RPC has one request body. EOF on the read half frees a parked waiter.
+            try:
+                readable, _, _ = select.select([self.connection], [], [], 0)
+                return bool(readable and not self.connection.recv(1, socket.MSG_PEEK))
+            except (OSError, ValueError):
+                return True
 
     return Handler
 
@@ -612,10 +818,12 @@ def bridge(port, token, coordinator):
                 result = {"protocolVersion": p if p in protocols else protocols[0],
                           "capabilities": {"tools": {"listChanged": False}},
                           "serverInfo": {"name": "local-swarm", "version": "0.1.0"}}
+                if coordinator:
+                    result["instructions"] = "Use LocalSwarm only when the user explicitly requests it for this task."
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                names = TOOLS if coordinator else ("board_post", "board_read", "swarm_inbox", "swarm_status", "swarm_report")
+                names = COORDINATOR_TOOLS if coordinator else WORKER_TOOLS
                 result = {"tools": [dict(name=n, description=TOOLS[n][0], inputSchema=TOOLS[n][1])
                                     for n in names]}
             elif method == "tools/call":
@@ -669,6 +877,10 @@ def main():
     start.add_argument("--codex-executable", type=Path)
     start.add_argument("--idle-seconds", type=float, default=0, help="stop after this many idle seconds (0 keeps running)")
     start.add_argument("--archive-days", type=float, default=7, help="retain eligible worktrees for this many days (0 disables)")
+    start.add_argument("--max-workers", type=int, default=4)
+    start.add_argument("--max-turns", type=int, default=8)
+    start.add_argument("--worker-timeout", type=int, default=300)
+    start.add_argument("--task-timeout", action="append", default=[], metavar="LEVEL=SECONDS")
     m = s.add_parser("mcp")
     m.add_argument("--owner-file")
     g = s.add_parser("merge")
@@ -697,6 +909,18 @@ def main():
         from orchestrator import Orchestrator
         if any(not math.isfinite(value) or value < 0 for value in (a.idle_seconds, a.archive_days)):
             p.error("idle seconds and archive days must be finite nonnegative numbers")
+        if min(a.max_workers, a.max_turns, a.worker_timeout) < 1:
+            p.error("worker limit, turn limit and timeout must be positive integers")
+        try:
+            task_timeouts = {}
+            for setting in a.task_timeout:
+                level, seconds_text = setting.split("=", 1)
+                seconds = int(seconds_text)
+                if level not in TASK_LEVELS or level in task_timeouts or seconds < 1:
+                    raise ValueError
+                task_timeouts[level] = seconds
+        except ValueError:
+            p.error("--task-timeout expects each task level at most once and positive integer seconds")
         state = Path(a.db).expanduser().resolve()
         os.umask(0o077)
         state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -731,18 +955,20 @@ def main():
                     if os.name == "nt":
                         worker_cli = resolve_codex(a.codex_executable)
                     model, effort = app.worker_assignment(req, executable=worker_cli)
-                except ValueError as exc:
+                except (OSError, ValueError) as exc:
                     return {"status": "blocked", "content": str(exc)}
                 req = {**req, "model": model, "reasoning_effort": effort}
             elif budget is not None:
                 raise ValueError("Claude workers cannot run under a Codex budget")
             return run_with_launcher(req, app, server.server_port, launchers[req["backend"]],
+                                     timeout=req.get("timeout") or a.worker_timeout,
                                      codex_executable=worker_cli)
-        eng = Engine(state, Path(a.repo).resolve(), run)
+        eng = Engine(state, Path(a.repo).resolve(), run, max_workers=a.max_workers, max_turns=a.max_turns)
         app = Service(eng, get_owner(a.owner_file, True), secrets.token_urlsafe(32),
                       backends=("mock", *launchers), operator=secrets.token_urlsafe(24),
                       orchestrator=Orchestrator(state.with_suffix(state.suffix + ".plans"), eng), budget=budget,
-                      policy=policy, catalog=catalog, idle_seconds=a.idle_seconds, archive_days=a.archive_days)
+                      policy=policy, catalog=catalog, idle_seconds=a.idle_seconds, archive_days=a.archive_days,
+                      worker_timeout=a.worker_timeout, task_timeouts=task_timeouts)
         server = ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(app))
         thread = threading.Thread(target=app.schedule, args=(server.shutdown,), daemon=True)
         thread.start()

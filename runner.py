@@ -1,8 +1,9 @@
 """Provider command construction and structured session receipts."""
+import io
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
-from queue import Empty, Queue
 import re
 import secrets
 import signal
@@ -84,38 +85,93 @@ def command(req, port, script=None):
 
 
 def parse_result(backend, stdout, rc, prior=None):
-    session, final, complete, failed = prior, "", False, False
+    receipt = TurnReceipt(backend, prior)
     for line in stdout.splitlines():
+        receipt.feed(line)
+    return receipt.result(rc)
+
+
+class TurnReceipt:
+    def __init__(self, backend, prior):
+        self.backend, self.prior, self.session = backend, prior, prior
+        self.final = ""
+        self.complete = self.failed = False
+        self.terminal = threading.Event()
+        self.error_categories = set()
+
+    def feed(self, line):
         try:
             row = json.loads(line)
         except ValueError:
-            continue
+            return
         if not isinstance(row, dict):
-            continue
-        if backend == "codex":
+            return
+        if self.backend == "codex":
             if row.get("type") == "thread.started":
-                session = row.get("thread_id") or session
+                self.session = row.get("thread_id") or self.session
             if row.get("type") == "item.completed":
                 item = row.get("item", {})
-                if item.get("type") == "agent_message":
-                    final = item.get("text", "")
-            complete |= row.get("type") == "turn.completed"
-            failed |= row.get("type") == "turn.failed"
+                if isinstance(item, dict) and item.get("type") == "agent_message":
+                    self.final = str(item.get("text", ""))[:4000]
+            self.complete |= row.get("type") == "turn.completed"
+            self.failed |= row.get("type") == "turn.failed"
+            if row.get("type") in ("error", "turn.failed"):
+                category = classify_failure(str(row.get("error") or row.get("message") or ""))
+                if category:
+                    self.error_categories.add(category)
         else:
             if row.get("type") == "system" and row.get("subtype") == "init":
-                session = row.get("session_id") or session
+                self.session = row.get("session_id") or self.session
             if row.get("type") == "result":
-                session = row.get("session_id") or session
-                final = row.get("result") or final
-                complete = row.get("subtype") == "success" and not row.get("is_error")
-                failed = not complete
-    if prior and session != prior:
-        return {"session_id": prior, "status": "failed", "content": "Provider returned a different session ID."}
-    if rc or failed or not (session and complete):
-        return {"session_id": session, "status": "failed",
-                "content": f"{backend} did not return a completed turn (exit {rc})."}
-    return {"session_id": session, "status": "waiting",
-            "content": str(final)[:4000] or f"{backend} turn exited; waiting for a mention."}
+                self.session = row.get("session_id") or self.session
+                self.final = str(row.get("result") or self.final)[:4000]
+                self.complete = row.get("subtype") == "success" and not row.get("is_error")
+                self.failed = not self.complete
+                if self.failed:
+                    category = classify_failure(self.final)
+                    if category:
+                        self.error_categories.add(category)
+        if self.complete or self.failed:
+            self.terminal.set()
+
+    def result(self, rc, tail=b"", category=None):
+        if self.prior and self.session != self.prior:
+            return worker_failure(self.prior, "session")
+        if category or rc or self.failed or not (self.session and self.complete):
+            if category is None:
+                category = classify_failure(tail.decode("utf-8", errors="replace"))
+                category = category or next((key for key in FAILURE_HINTS if key in self.error_categories), "provider")
+            return worker_failure(self.session, category)
+        return {"session_id": self.session, "status": "waiting",
+                "content": self.final or f"{self.backend} turn exited; waiting for a mention."}
+
+
+FAILURE_HINTS = {
+    "quota": "Provider rate limit or quota reached. Resume explicitly after checking capacity.",
+    "login": "Provider authentication failed. Check the worker account login.",
+    "sandbox": "The worker sandbox denied launch or access. Check the configured sandbox and worktree.",
+    "cli": "The worker CLI could not start. Check the configured launcher and provider executable.",
+    "timeout": "Provider turn exceeded its worker timeout. Check the task and its runtime limit.",
+    "session": "Provider returned a different session ID. Check the saved session or start a new task attempt.",
+    "provider": "Provider did not return a completed turn. Check the worker session and local launcher.",
+}
+
+
+def classify_failure(text):
+    # Classify in memory. Never persist or interpolate untrusted diagnostics.
+    text = text.lower()
+    patterns = {
+        "quota": ("rate limit", "rate_limit", "quota", "usage limit", "too many requests", "429"),
+        "login": ("unauthorized", "authentication", "token expired", "login required", "not logged in", "401"),
+        "sandbox": ("sandbox", "mxc", "access is denied", "permission denied"),
+        "cli": ("executable not found", "no such file or directory", "set localswarm_codex_exe", "not recognized"),
+    }
+    return next((key for key, markers in patterns.items() if any(marker in text for marker in markers)), None)
+
+
+def worker_failure(session, category):
+    return {"session_id": session, "status": "paused" if category == "quota" else "failed",
+            "content": f"[{category}] {FAILURE_HINTS[category]}"}
 
 
 def run_with_launcher(req, app, port, launcher, timeout=300, *, codex_executable=None):
@@ -141,63 +197,126 @@ def run_with_launcher(req, app, port, launcher, timeout=300, *, codex_executable
     try:
         if os.name == "nt" and req["backend"] == "codex":
             return run_windows_codex(req, argv, env, prompt, timeout)
-        with subprocess.Popen(argv, cwd=req["repo_path"], env=env,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              text=True, encoding="utf-8", errors="replace",
-                              start_new_session=os.name != "nt") as child:
-            try:
-                output, _ = child.communicate(prompt, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                stop_worker(child)
-                return {"status": "failed", "content": "Provider turn exceeded worker timeout."}
-        return parse_result(req["backend"], output, child.returncode, req.get("session_id"))
+        return run_process(req, argv, env, prompt, timeout)
     finally:
         app.remove_actor(token)
 
 
 def run_windows_codex(req, argv, env, prompt, timeout):
     """Reap a CLI that delivered its turn receipt but stalled during shutdown."""
-    output = []
-    receipt = Queue()
+    return run_process({**req, "backend": "codex"}, argv, env, prompt, timeout, exit_grace=2)
 
-    def collect_stdout(stream):
-        for line in stream:
-            output.append(line)
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(event, dict) and event.get("type") in ("turn.completed", "turn.failed"):
-                receipt.put(event["type"])
-        receipt.put(None)
 
-    # Give the CLI a finite prompt stream even when its Windows launcher is a
-    # Python wrapper. The reader observes JSONL while the provider is still alive.
+def run_process(req, argv, env, prompt, timeout, *, exit_grace=None):
+    cancellation = req.get("cancel_event") or threading.Event()
+    receipt = TurnReceipt(req["backend"], req.get("session_id"))
+    tail = bytearray()
+
+    def collect_stdout(binary):
+        with io.TextIOWrapper(binary, encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                receipt.feed(line)
+
+    def collect_stderr(stream):
+        with stream:
+            while chunk := stream.read1(4096):
+                del tail[:max(0, len(tail) + len(chunk) - 4096)]
+                tail.extend(chunk)
+
+    if cancellation.is_set():
+        return {"status": "cancelled", "session_id": receipt.session}
+    # Keep stdin finite and drain both pipes while the provider is running.
     with tempfile.TemporaryFile() as input_file:
         input_file.write(prompt.encode("utf-8"))
         input_file.seek(0)
-        with subprocess.Popen(argv, cwd=req["repo_path"], env=env, stdin=input_file,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              text=True, encoding="utf-8", errors="replace") as child:
-            reader = threading.Thread(target=collect_stdout, args=(child.stdout,), daemon=True)
-            reader.start()
+        try:
+            child = subprocess.Popen(argv, cwd=req["repo_path"], env=env, stdin=input_file,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name != "nt")
+        except OSError:
+            return worker_failure(receipt.session, "cli")
+        with child, ExitStack() as cleanup:
+            close_job = windows_process_job(child) if os.name == "nt" else None
+            if close_job:
+                cleanup.callback(close_job)
+            readers = [threading.Thread(target=collector, args=(stream,), daemon=True) for collector, stream in
+                       ((collect_stdout, child.stdout), (collect_stderr, child.stderr))]
+            for reader in readers:
+                reader.start()
             deadline = time.monotonic() + timeout
-            terminal = None
-            forced = False
-            try:
-                terminal = receipt.get(timeout=timeout)
-                remaining = max(0, deadline - time.monotonic())
-                child.wait(timeout=min(2, remaining) if terminal else remaining)
-            except (Empty, subprocess.TimeoutExpired):
-                stop_worker(child)
-                forced = True
-            reader.join(timeout=5)
-            if forced and terminal != "turn.completed":
-                return {"status": "failed", "content": "Provider turn exceeded worker timeout."}
-            if reader.is_alive():
-                return {"status": "failed", "content": "Provider stdout did not close after the worker exited."}
+            cleanup_deadline = None
+            forced = timed_out = False
+            while child.poll() is None or any(reader.is_alive() for reader in readers):
+                now = time.monotonic()
+                if cancellation.is_set() or now >= deadline or (cleanup_deadline is not None and now >= cleanup_deadline):
+                    if close_job:
+                        close_job()
+                    else:
+                        stop_worker(child)
+                    forced = True
+                    timed_out = now >= deadline
+                    break
+                if exit_grace and cleanup_deadline is None and receipt.terminal.is_set():
+                    cleanup_deadline = now + exit_grace
+                cancellation.wait(min(.05, max(0, deadline - now)))
+            for reader in readers:
+                reader.join(timeout=2)
+            if cancellation.is_set():
+                return {"status": "cancelled", "session_id": receipt.session}
+            if any(reader.is_alive() for reader in readers):
+                return receipt.result(1, bytes(tail), "provider")
             rc = child.wait()
-    return parse_result("codex", "".join(output), 0 if forced else rc, req.get("session_id"))
+    if timed_out and not receipt.terminal.is_set():
+        return receipt.result(rc, bytes(tail), classify_failure(tail.decode("utf-8", errors="replace")) or "timeout")
+    return receipt.result(0 if forced and receipt.complete else rc, bytes(tail))
+
+
+def windows_process_job(child):
+    """Tie descendants to the runner handle even if the launcher exits first."""
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class BasicLimits(c.Structure):
+        _fields_ = [("process_time", c.c_longlong), ("job_time", c.c_longlong), ("flags", w.DWORD),
+                    ("min_working_set", c.c_size_t), ("max_working_set", c.c_size_t),
+                    ("process_limit", w.DWORD), ("affinity", c.c_size_t), ("priority", w.DWORD),
+                    ("scheduling_class", w.DWORD)]
+
+    class ExtendedLimits(c.Structure):
+        _fields_ = [("basic", BasicLimits), ("io_counters", c.c_ulonglong * 6), ("process_memory", c.c_size_t),
+                    ("job_memory", c.c_size_t), ("peak_process_memory", c.c_size_t), ("peak_job_memory", c.c_size_t)]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = (c.c_void_p, w.LPCWSTR)
+    kernel.CreateJobObjectW.restype = w.HANDLE
+    kernel.OpenProcess.argtypes = (w.DWORD, w.BOOL, w.DWORD)
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.SetInformationJobObject.argtypes = (w.HANDLE, c.c_int, c.c_void_p, w.DWORD)
+    kernel.AssignProcessToJobObject.argtypes = (w.HANDLE, w.HANDLE)
+    kernel.CloseHandle.argtypes = (w.HANDLE,)
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        return None
+
+    def close():
+        nonlocal job
+        if job:
+            kernel.CloseHandle(job)
+            job = None
+
+    limits = ExtendedLimits()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)):
+        close()
+        return None
+    process = kernel.OpenProcess(0x0101, False, child.pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    try:
+        if process and kernel.AssignProcessToJobObject(job, process):
+            return close
+    finally:
+        if process:
+            kernel.CloseHandle(process)
+    close()
+    return None
 
 
 def stop_worker(child):
