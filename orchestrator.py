@@ -400,6 +400,16 @@ class Orchestrator:
         task = self.task_for_actor(name)
         return task[0] if task else None
 
+    def record_screenshot(self, plan_id, task_id, actor, caption, png):
+        with self._lock:
+            _, _, rows = self._plan(plan_id)
+            row = rows.get(task_id)
+            if row is None:
+                raise ValueError("unknown task")
+            if actor != "coordinator" and (row["status"] == "canceled" or actor not in self._actors(row)):
+                raise PermissionError("only the current task members can publish its screenshots")
+            return self.engine.record_screenshot(actor, plan_id, task_id, caption, png)
+
     def _plan(self, plan_id):
         plan = self._db.execute("SELECT * FROM plans WHERE plan_id=?", (plan_id,)).fetchone()
         if plan is None:
@@ -739,6 +749,8 @@ class Orchestrator:
             )
         elif members[verifier]["base_revision"] != revision:
             raise ValueError("recovered verifier is not pinned to the reported revision")
+        elif members[verifier]["cancelled"]:
+            raise ValueError("the verifier for this base was cancelled before reporting")
         self._change(row, status="verifying")
 
     def _finish_review(self, t, row, worker, verifier, candidate):
@@ -753,9 +765,6 @@ class Orchestrator:
         if candidate:
             if candidate["revision"] != revision or self.integration.pinned(candidate["ref"]) != revision:
                 raise ValueError("prepared candidate no longer matches its pinned revision")
-            if candidate["base"] != self._head and not self._merged(revision):
-                self._needs_reverify(row, "Target advanced while the candidate was in review")
-                return
         if row["report_verdict"] == "rework":
             if candidate:
                 self._change(row, status="blocked", blocked_from="needs_reverify", evidence=row["report_evidence"])
@@ -793,13 +802,15 @@ class Orchestrator:
                 self._change(row, status="implementing", blocked_from=None)
             return
         candidate = self._candidate(row)
+        if (candidate and state in ("verifying", "verification_reported")
+                and self._head != candidate["base"] and not self._merged(row["revision"])):
+            self.engine.cancel(verifier)
+            self._needs_reverify(row, "Target advanced while the candidate was in review")
+            return
         if state in ("implementing", "verifying"):
             actor = worker if state == "implementing" else verifier
             m = self._ready_member(actor, members)
-            if m["active"] or not m["turns"]:
-                return
-            if candidate and self._head != candidate["base"] and not self._merged(row["revision"]):
-                self._needs_reverify(row, "Target advanced while the candidate was in review")
+            if m["active"] or (not m["turns"] and not m["cancelled"]):
                 return
             reason = self.engine.blocked_reason(actor)
             if reason:

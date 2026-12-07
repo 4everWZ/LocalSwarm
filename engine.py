@@ -10,10 +10,12 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import sqlite3
+import struct
 import subprocess
 import threading
 import time
 import uuid
+import zlib
 
 from integration import Integration
 
@@ -23,6 +25,8 @@ else:
     import fcntl
 
 TERMINAL_WORKER_STATES = ("blocked", "paused", "failed", "limited", "cancelled", "interrupted")
+SCREENSHOT_BYTES = 1024 * 1024
+SCREENSHOT_LIMIT = 40
 
 
 class Engine:
@@ -78,6 +82,11 @@ class Engine:
                     prior_effort TEXT, prior_coordinator TEXT, model TEXT NOT NULL, effort TEXT, coordinator TEXT
                 );
                 CREATE INDEX IF NOT EXISTS worker_route_lookup ON worker_route_history(name,seq);
+                CREATE TABLE IF NOT EXISTS screenshots(
+                    seq INTEGER PRIMARY KEY, plan_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                    width INTEGER NOT NULL, height INTEGER NOT NULL, png BLOB NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS screenshots_plan ON screenshots(plan_id,seq);
             """)
             if "created_at" not in {r["name"] for r in self._db.execute("PRAGMA table_info(events)")}:
                 self._db.execute("ALTER TABLE events ADD COLUMN created_at TEXT")
@@ -92,7 +101,8 @@ class Engine:
             for column, schema in (("archive_since", "REAL"), ("archive_revision", "TEXT"),
                                    ("archive_state", "TEXT NOT NULL DEFAULT 'live'"), ("plan_id", "TEXT"),
                                    ("cancelled", "INTEGER NOT NULL DEFAULT 0"),
-                                   ("paused", "INTEGER NOT NULL DEFAULT 0"), ("timeout", "INTEGER")):
+                                   ("paused", "INTEGER NOT NULL DEFAULT 0"), ("timeout", "INTEGER"),
+                                   ("workspace", "TEXT NOT NULL DEFAULT 'isolated'")):
                 if column not in worker_columns:
                     self._db.execute(f"ALTER TABLE workers ADD COLUMN {column} {schema}")
             with self._txn():
@@ -156,13 +166,19 @@ class Engine:
 
     def spawn(self, name, role, brief, allowed_paths, backend, model,
               review_worker=None, review_revision=None, reasoning_effort=None, coordinator=None, *,
-              plan_id=None, timeout=None, pinned_revision=None):
+              plan_id=None, timeout=None, pinned_revision=None, workspace="isolated"):
         if (not isinstance(name, str) or name.lower() in {"operator", "coordinator"}
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", name)):
             raise ValueError("invalid worker name")
         if isinstance(allowed_paths, str):
             raise ValueError("allowed_paths must be a sequence of paths")
         allowed = list(allowed_paths)
+        if workspace not in ("isolated", "inherit"):
+            raise ValueError("invalid workspace mode")
+        if workspace == "inherit" and (role != "worker" or allowed or plan_id is not None
+                                       or backend not in ("codex", "mock")
+                                       or any(v is not None for v in (review_worker, review_revision, pinned_revision))):
+            raise ValueError("inherited workspaces require a manual Codex or mock worker with no allowed write paths")
         for path in allowed:
             if (not isinstance(path, str) or not path or path.startswith("/") or "\\" in path
                 or any(p in ("", ".", "..", ".git") for p in path.rstrip("/").split("/"))):
@@ -187,17 +203,20 @@ class Engine:
                     raise ValueError("a pinned revision is verifier-only and excludes a review worker")
                 self._git(self.repo_path, "cat-file", "-e", pinned_revision + "^{commit}")
                 base = pinned_revision
-            location = self.db_path.parent / (self.db_path.name + ".worktrees") / (name + "-" + uuid.uuid4().hex)
-            location.parent.mkdir(exist_ok=True)
-            self._git(self.repo_path, "worktree", "add", "--detach", str(location), base)
+            if workspace == "inherit":
+                location = self._inherited_path()
+            else:
+                location = self.db_path.parent / (self.db_path.name + ".worktrees") / (name + "-" + uuid.uuid4().hex)
+                location.parent.mkdir(exist_ok=True)
+                self._git(self.repo_path, "worktree", "add", "--detach", str(location), base)
             with self._txn():
                 cursor = self._db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
                 self._db.execute("""INSERT INTO workers
                     (name, role, brief, allowed_paths, backend, model, repo_path, base_revision, cursor,
-                     reasoning_effort, coordinator, plan_id, timeout) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     reasoning_effort, coordinator, plan_id, timeout, workspace) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (name, role, brief, json.dumps(allowed), backend, model, str(location), base, cursor,
                      reasoning_effort, json.dumps(coordinator) if coordinator is not None else None,
-                     plan_id, timeout if timeout is not None else self.worker_timeout))
+                     plan_id, timeout if timeout is not None else self.worker_timeout, workspace))
                 self._insert("operator", [name], brief, "spawned")
             return self._get(name)
 
@@ -226,6 +245,44 @@ class Engine:
                     raise ValueError("waiting requires valid recipients other than the sender")
             seq = self._insert(actor, targets, content, status, "board", plan_ids=plan_ids)
         return seq
+
+    @staticmethod
+    def _screenshot_dimensions(png):
+        if (not 57 <= len(png) <= SCREENSHOT_BYTES or png[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+            raise ValueError("screenshot must be a PNG at most 1 MiB")
+        width, height = struct.unpack_from(">II", png, 16)
+        if not (1 <= width <= 4096 and 1 <= height <= 4096 and width * height <= 8 * 1024 * 1024):
+            raise ValueError("screenshot dimensions exceed the 4096-pixel side or 8-Mi-pixel limit")
+        offset, has_pixels = 8, False
+        while offset + 12 <= len(png):
+            length, kind = struct.unpack_from(">I4s", png, offset)
+            end = offset + 8 + length
+            if end + 4 > len(png) or kind == b"acTL":
+                break
+            if zlib.crc32(png[offset + 4:end]) != struct.unpack_from(">I", png, end)[0]:
+                break
+            if kind == b"IEND":
+                if length == 0 and has_pixels and end + 4 == len(png):
+                    return width, height
+                break
+            has_pixels |= kind == b"IDAT" and length > 0
+            offset = end + 4
+        raise ValueError("screenshot must be a complete still PNG")
+
+    def record_screenshot(self, actor, plan_id, task_id, caption, png):
+        caption = caption.strip()
+        if not caption:
+            raise ValueError("screenshot requires a caption")
+        width, height = self._screenshot_dimensions(png)
+        with self._lock, self._txn():
+            if self.is_cancelled(actor):
+                raise PermissionError("cancelled worker cannot publish screenshots")
+            count = self._db.execute("SELECT count(*) FROM screenshots WHERE plan_id=?", (plan_id,)).fetchone()[0]
+            if count >= SCREENSHOT_LIMIT:
+                raise ValueError(f"plan screenshot limit reached ({SCREENSHOT_LIMIT})")
+            seq = self._insert(actor, [], caption, "screenshot", "board", plan_ids=(plan_id,))
+            self._db.execute("INSERT INTO screenshots VALUES(?,?,?,?,?,?)", (seq, plan_id, task_id, width, height, png))
+        return {"seq": seq, "plan_id": plan_id, "task_id": task_id}
 
     @staticmethod
     def event_plan_sql(event_alias="events"):
@@ -298,7 +355,9 @@ class Engine:
             ((source='plan' AND status IN ('blocked','passed','needs_reverify','integrated',
                 'verification_reported','canceled','plan_submitted','plan_amended','resumed'))
               OR (source='board' AND actor<>'coordinator'
-                AND EXISTS (SELECT 1 FROM json_each(mentions) WHERE value='coordinator')))"""
+                AND (EXISTS (SELECT 1 FROM json_each(mentions) WHERE value='coordinator')
+                  OR (:plan_id IS NULL AND status='done' AND EXISTS (
+                        SELECT 1 FROM workers w WHERE w.name=events.actor AND w.plan_id IS NULL)))))"""
         if plan_id is not None:
             query += " AND " + self.event_plan_sql()
         query += " ORDER BY seq LIMIT 51"
@@ -338,7 +397,7 @@ class Engine:
             return [self._worker(row) for row in self._db.execute("SELECT * FROM workers ORDER BY name")]
 
     def _member_states(self, names=None):
-        sql = """SELECT w.name,w.role,w.backend,w.model,w.reasoning_effort,w.active,w.archive_state,
+        sql = """SELECT w.name,w.role,w.backend,w.model,w.reasoning_effort,w.active,w.archive_state,w.workspace,
                   w.cursor,w.turns,w.plan_id,w.cancelled,w.paused,
                   signal.status AS latest_status,signal.content AS latest_detail,
                   question.seq AS question_seq,question.mentions AS question_targets,
@@ -420,14 +479,14 @@ class Engine:
         with self._lock:
             worker = self._get(name)
             status = self.member_summary([name])[0]["status"]
-            if worker["backend"] != "codex" or not worker["session_id"]:
-                raise ValueError("resume requires an existing Codex session")
+            if worker["backend"] != "codex" or (not worker["session_id"] and status != "paused"):
+                raise ValueError("resume requires a Codex session or a Codex worker paused before session creation")
             if worker["turns"] >= self.max_turns:
                 raise ValueError("worker has exhausted its turn budget; request a new task attempt")
             if status not in ("paused", "blocked", "failed", "waiting", "interrupted"):
                 raise ValueError("only an inactive eligible Codex worker can resume")
             self.ensure_worktree(worker)
-            path = self._archive_path(worker)
+            path = self.repo_path if worker["workspace"] == "inherit" else self._archive_path(worker)
             root = self._git(path, "rev-parse", "--show-toplevel").strip()
             common = self._git(path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
             expected = self._git(self.repo_path, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
@@ -489,6 +548,12 @@ class Engine:
             raise ValueError("worktree path is outside managed storage")
         return path
 
+    def _inherited_path(self):
+        root = Path(self._git(self.repo_path, "rev-parse", "--show-toplevel").strip()).resolve()
+        if root != self.repo_path or self.repo_path.resolve() != self.repo_path:
+            raise ValueError("inherited workspace is not the registered repository root")
+        return root
+
     @staticmethod
     def _archive_ref(worker):
         return "refs/localswarm/archived/" + worker["name"]
@@ -523,6 +588,9 @@ class Engine:
             through = self.latest_seq()
             for worker in self.members():
                 name = worker["name"]
+                if worker["workspace"] == "inherit":
+                    results.append({"worker": name, "status": "skipped", "reason": "Inherited read-only checkout"})
+                    continue
                 revision = eligible.get(name)
                 state = worker["archive_state"]
                 if state == "archived":
@@ -569,6 +637,10 @@ class Engine:
 
     def ensure_worktree(self, worker):
         with self._lock:
+            if worker["workspace"] == "inherit":
+                if Path(worker["repo_path"]) != self._inherited_path():
+                    raise ValueError("inherited workspace does not match the registered checkout")
+                return
             if worker["archive_state"] == "live":
                 return
             path = self._archive_path(worker)
@@ -603,7 +675,7 @@ class Engine:
         through = self.latest_seq()
         members = {row["name"]: self._view_member(row, through) for row in self._member_states()}
         stalled = {name for name, row in members.items() if row["status"] == "waiting"}
-        unable = {name for name, row in members.items() if row["status"] in (*TERMINAL_WORKER_STATES, "done")}
+        unable = {name for name, row in members.items() if row["status"] in (*TERMINAL_WORKER_STATES, "done", "idle")}
         while stalled:
             # Remove open chains until only closed waits and chains leading to them remain.
             waiting_or_unable = stalled | unable
@@ -760,6 +832,8 @@ class Engine:
             worker = self._get(worker_name)
             if worker["role"] == "verifier":
                 raise ValueError("verifiers cannot be merged")
+            if worker["workspace"] == "inherit":
+                raise ValueError("an inherited read-only workspace cannot be merged")
             if worker["cancelled"]:
                 raise ValueError("cancelled workers cannot be merged")
             if worker["active"]:

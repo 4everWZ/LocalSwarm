@@ -1,14 +1,33 @@
 """Exercise plan-scoped reads and lazy review details against persisted board state."""
+import base64
+from http.cookiejar import CookieJar
+from http.server import ThreadingHTTPServer
+import json
 from pathlib import Path
+import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import HTTPCookieProcessor, ProxyHandler, build_opener
+import zlib
 
-from board_api import BoardAPI, PAGE_SIZE
-from engine import Engine
+from board_api import BoardAPI, PAGE_SIZE, SCREENSHOT_PAGE_SIZE
+from engine import Engine, SCREENSHOT_LIMIT
 from orchestrator import Orchestrator
-from swarm import Service, mock_runner
+from swarm import Service, make_handler, mock_runner, remote
+
+
+def screenshot_png():
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+            + chunk(b"tEXt", b"Fixture\x00" + b"a" * 100000)
+            + chunk(b"IDAT", zlib.compress(b"\x00\x40")) + chunk(b"IEND", b""))
 
 
 class BoardTest(unittest.TestCase):
@@ -94,3 +113,77 @@ class BoardTest(unittest.TestCase):
         older = self.board.review_history(query | {"before": [str(recent["next_before"])]})
         self.assertEqual([report["evidence"] for report in older["reports"]], ["Review 0"])
         self.assertIsNone(older["next_before"])
+
+    def test_screenshot_upload_timeline_and_image_are_scoped_and_private(self):
+        self.orchestrator.tick()
+        alpha, _ = self.orchestrator._names("alpha", "build", 1)
+        beta, _ = self.orchestrator._names("beta", "build", 1)
+        self.app.add_actor("actor-alpha", alpha)
+        self.app.add_actor("actor-beta", beta)
+        png = screenshot_png()
+        payload = {"plan_id": "alpha", "task_id": "build", "caption": "Before",
+                   "png_base64": base64.b64encode(png).decode("ascii")}
+        with ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.app)) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                def upload(token, args):
+                    return remote(server.server_port, token, "/rpc", {"name": "swarm_screenshot", "args": args})
+
+                with self.assertRaisesRegex(RuntimeError, "current task members"):
+                    upload("actor-beta", payload)
+                with self.assertRaisesRegex(RuntimeError, "valid base64"):
+                    upload("actor-alpha", payload | {"png_base64": "C:/local.png"})
+                with self.assertRaisesRegex(RuntimeError, "complete still PNG"):
+                    upload("actor-alpha", payload | {"png_base64": base64.b64encode(png[:-1]).decode()})
+                first = upload("actor-alpha", payload)["seq"]
+                owner_file = self.engine.db_path.with_suffix(".owner")
+                image_file = self.engine.db_path.with_suffix(".png")
+                owner_file.write_text("owner\n")
+                image_file.write_bytes(png)
+                stdout = subprocess.check_output([sys.executable, str(Path(__file__).resolve().parents[1] / "swarm.py"),
+                                                  "--port", str(server.server_port), "screenshot", "--owner-file",
+                                                  str(owner_file), "--plan", "alpha", "--task", "build", "--caption",
+                                                  "After", str(image_file)], text=True)
+                self.assertGreater(json.loads(stdout)["seq"], first)
+                for i in range(SCREENSHOT_PAGE_SIZE - 1):
+                    upload("owner", payload | {"caption": f"Step {i}"})
+
+                origin = f"http://127.0.0.1:{server.server_port}"
+                browser = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
+                link = f"/board/screenshot?plan_id=alpha&seq={first}"
+                with self.assertRaises(HTTPError) as denied:
+                    browser.open(origin + link)
+                self.assertEqual(denied.exception.code, 403)
+                with browser.open(origin + "/open/view"):
+                    pass
+                with browser.open(origin + "/board/plan?plan_id=alpha") as response:
+                    page = json.load(response)["screenshots"]
+                self.assertEqual(len(page["items"]), SCREENSHOT_PAGE_SIZE)
+                self.assertNotIn("png_base64", page["items"][0])
+                with browser.open(origin + f"/board/screenshots?plan_id=alpha&before={page['next_before']}") as response:
+                    older, = json.load(response)["items"]
+                self.assertEqual((older["seq"], older["actor"], older["caption"]), (first, alpha, "Before"))
+                with self.assertRaises(HTTPError) as wrong_plan:
+                    browser.open(origin + link.replace("plan_id=alpha", "plan_id=beta"))
+                self.assertEqual(wrong_plan.exception.code, 404)
+                self.engine.cancel(alpha)
+                with self.assertRaisesRegex(RuntimeError, "cancelled worker"):
+                    upload("actor-alpha", payload)
+                self.engine.close()
+                with browser.open(origin + link) as response:
+                    self.assertEqual(response.headers.get_content_type(), "image/png")
+                    self.assertEqual(response.read(), png)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_screenshot_limit_leaves_published_history_intact(self):
+        png = screenshot_png()
+        for i in range(SCREENSHOT_LIMIT):
+            self.orchestrator.record_screenshot("alpha", "build", "coordinator", str(i), png)
+        cursor = self.engine.latest_seq()
+        with self.assertRaisesRegex(ValueError, "screenshot limit"):
+            self.orchestrator.record_screenshot("alpha", "build", "coordinator", "extra", png)
+        self.assertEqual(self.engine.latest_seq(), cursor)
+        self.assertEqual(self.board.screenshot({"plan_id": ["alpha"], "seq": [str(cursor)]}), png)

@@ -1,4 +1,4 @@
-"""Native Codex launcher using MXC and a worktree-scoped permission profile."""
+"""Native Codex launcher using MXC and checkout-scoped permissions."""
 import json
 import os
 from pathlib import Path
@@ -18,11 +18,20 @@ def main():
     if worktree != Path.cwd().resolve() or args[:2] not in (["-s", "read-only"], ["-s", "workspace-write"]):
         raise SystemExit("Expected a LocalSwarm Git worktree and sandbox role")
     mode = "read" if args[1] == "read-only" else "write"
-    prefix, separator, gitdir = (worktree / ".git").read_text(encoding="utf-8").strip().partition(": ")
-    if prefix != "gitdir" or not separator or not gitdir:
-        raise SystemExit("Expected a linked Git worktree")
-    worktree_git = (worktree / gitdir).resolve(strict=True)
-    common_git = (worktree_git / (worktree_git / "commondir").read_text(encoding="utf-8").strip()).resolve(strict=True)
+    inherited = os.environ.get("LOCALSWARM_WORKSPACE") == "inherit"
+    if inherited and mode != "read":
+        raise SystemExit("An inherited checkout requires the read-only sandbox")
+    dot_git = worktree / ".git"
+    if inherited and dot_git.is_dir() and (dot_git / "HEAD").is_file():
+        common_git = dot_git.resolve(strict=True)
+    else:
+        if not dot_git.is_file():
+            raise SystemExit("Expected a linked Git worktree")
+        prefix, separator, gitdir = dot_git.read_text(encoding="utf-8").strip().partition(": ")
+        if prefix != "gitdir" or not separator or not gitdir:
+            raise SystemExit("Expected a linked Git worktree")
+        worktree_git = (worktree / gitdir).resolve(strict=True)
+        common_git = (worktree_git / (worktree_git / "commondir").read_text(encoding="utf-8").strip()).resolve(strict=True)
 
     # The CLI uses its own login and can reach the provider. Its worker commands
     # run in MXC with a separate filesystem and network policy.

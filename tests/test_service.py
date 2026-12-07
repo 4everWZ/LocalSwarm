@@ -221,6 +221,10 @@ class ServiceTest(unittest.TestCase):
         self.assertIn('"actor": "peer"', prompt)
         self.assertIn("cedar-429", prompt)
         self.assertNotIn("Redundant brief", prompt)
+        self.assertIn("Final reply text stays in your session", prompt)
+        self.assertIn("Post your completion summary with board_post and status done.", prompt)
+        _, prompt = command({**req, "plan_id": "docs"}, 7420)
+        self.assertNotIn("Post your completion summary with board_post and status done.", prompt)
 
     @unittest.skipUnless(os.name == "nt", "native Windows provider shutdown")
     def test_windows_reaps_cli_that_stays_alive_after_completed_receipt(self):

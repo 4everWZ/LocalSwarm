@@ -1,5 +1,6 @@
 """Local Swarm: stdio MCP bridge, durable scheduler, read-only web board."""
 import argparse
+import base64
 import getpass
 import hashlib
 import http.cookies
@@ -19,6 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from budget import AUTO_MODELS, Budget, MODEL_TIERS, RoutingPolicy, TASK_LEVELS
+from engine import Engine, SCREENSHOT_BYTES
+from runner import WORKER_TOOLS
 
 
 def encode(obj):
@@ -37,6 +40,7 @@ TASK_LEVEL = {"enum": list(TASK_LEVELS)}
 MODEL_TIER = {"enum": list(MODEL_TIERS)}
 SEQ = {"type": "integer", "minimum": 0}
 RESUME_ROUTE = {"model": STR, "reasoning_effort": STR, "model_tier": MODEL_TIER}
+SCREENSHOT_BASE64 = 4 * ((SCREENSHOT_BYTES + 2) // 3)
 TASK = schema({"id": STR, "dependencies": STRS, "role": STR,
                "backend": {"enum": ["mock", "codex", "claude"]}, "model": STR,
                "allowed_paths": STRS, "criterion": STR,
@@ -55,7 +59,8 @@ TOOLS = {
                      schema({"plan_id": STR, "compact": {"type": "boolean"}})),
     "swarm_members": ("Read member activity, models, and waiting state.",
                       schema({"plan_id": STR})),
-    "swarm_wait": ("Wait for actionable coordinator events, optionally for one plan.",
+    "swarm_wait": ("Wait for actionable coordinator events, optionally for one plan. "
+                   "Repository-wide waits also include manual workers' done posts.",
                    schema({"since_seq": SEQ, "plan_id": STR,
                            "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": 25}},
                           ("since_seq",))),
@@ -83,12 +88,18 @@ TOOLS = {
                             ("plan_id", "task_id", "verdict", "evidence"))),
     "swarm_spawn": ("Start an approved local development task.",
                     schema({"name": STR, "role": {"enum": ["worker", "verifier"]},
+                            "workspace": {"enum": ["isolated", "inherit"], "description":
+                                          "Set inherit for a read-only manual Codex worker with empty allowed_paths."},
                             "brief": STR, "allowed_paths": STRS,
                             "backend": {"enum": ["mock", "codex", "claude"]}, "model": STR,
                             "task_level": TASK_LEVEL, "model_tier": MODEL_TIER, "reasoning_effort": STR,
                             "coordinator": COORDINATOR,
                             "review_worker": STR, "review_revision": STR},
                            ("name", "role", "brief", "allowed_paths"))),
+    "swarm_screenshot": ("Publish a still PNG as timeline evidence for a plan task.",
+                         schema({"plan_id": STR, "task_id": STR, "caption": {"type": "string", "maxLength": 160},
+                                 "png_base64": {"type": "string", "maxLength": SCREENSHOT_BASE64}},
+                                ("plan_id", "task_id", "caption", "png_base64"))),
     "board_post": ("Post as the authenticated actor. Mention @name, @coordinator or @plan:<plan-id>.",
                    schema({"mentions": STRS, "content": STR, "plan_id": STR, "status": {"enum": ["waiting", "done"]}},
                           ("content",))),
@@ -98,7 +109,6 @@ TOOLS = {
     "swarm_merge": ("Preview integration. An operator must separately approve the exact revision.",
                     schema({"worker_name": STR}, ("worker_name",))),
 }
-WORKER_TOOLS = ("board_post", "board_read", "swarm_inbox", "swarm_status", "swarm_report")
 COORDINATOR_TOOLS = tuple(name for name in TOOLS if name != "swarm_report")
 
 
@@ -307,6 +317,7 @@ class Service:
             return self.engine.spawn(args["name"], args["role"], args["brief"], args["allowed_paths"], backend, model,
                                      reasoning_effort=effort, coordinator=self.budget_record(coordinator),
                                      timeout=self.timeout_for_level(args.get("task_level", "standard")),
+                                     workspace=args.get("workspace", "isolated"),
                                      review_worker=args.get("review_worker"), review_revision=args.get("review_revision"))
 
     def amend_plan(self, args):
@@ -515,6 +526,15 @@ class Service:
         with self.lock:
             if name in ("swarm_status", "swarm_report") and self.orchestrator is None:
                 raise ValueError("plan service unavailable")
+            if name == "swarm_screenshot":
+                if self.orchestrator is None:
+                    raise ValueError("plan service unavailable")
+                try:
+                    png = base64.b64decode(args["png_base64"], validate=True)
+                except ValueError:
+                    raise ValueError("screenshot must contain valid base64 PNG data") from None
+                return self.orchestrator.record_screenshot(args["plan_id"], args["task_id"], actor,
+                                                           args["caption"], png)
             if name == "swarm_cancel":
                 worker, plan, task = self.task_target(args)
                 if worker:
@@ -626,7 +646,7 @@ def make_handler(app):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                             "connect-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'none'")
+                             "connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'")
 
         def send(self, code, obj, kind="application/json"):
             content = encode(obj) if kind == "application/json" else obj
@@ -686,7 +706,10 @@ def make_handler(app):
                 return self.send(200, data)
             if u.path.startswith("/board/"):
                 try:
-                    return self.send(200, board.get(u.path, parse_qs(u.query)))
+                    query = parse_qs(u.query)
+                    if u.path == "/board/screenshot":
+                        return self.send(200, board.screenshot(query), "image/png")
+                    return self.send(200, board.get(u.path, query))
                 except ValueError as exc:
                     return self.send(400, {"error": str(exc)})
                 except KeyError:
@@ -742,11 +765,14 @@ def make_handler(app):
             try:
                 self.connection.settimeout(5)
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 100000:
+                maximum = SCREENSHOT_BASE64 + 32768 if self.path == "/rpc" else 100000
+                if not 0 < length <= maximum:
                     raise ValueError("invalid body length")
                 data = json.loads(self.rfile.read(length))
                 if not isinstance(data, dict):
                     raise ValueError("expected object")
+                if length > 100000 and data.get("name") != "swarm_screenshot":
+                    raise ValueError("invalid body length")
                 if self.path == "/operator-merge":
                     if set(data) != {"worker", "revision", "base_revision"} or not isinstance(data["worker"], str):
                         raise ValueError("expected worker and reviewed revision")
@@ -861,6 +887,24 @@ def get_owner(file, create=False):
     return p.read_text().strip()
 
 
+def add_screenshot_arguments(parser):
+    parser.add_argument("--plan", required=True)
+    parser.add_argument("--task", required=True)
+    parser.add_argument("--caption", required=True)
+    parser.add_argument("file", type=Path)
+
+
+def screenshot_arguments(args):
+    with args.file.open("rb") as image:
+        data = image.read(SCREENSHOT_BYTES + 1)
+    if len(data) > SCREENSHOT_BYTES:
+        raise ValueError("screenshot must be at most 1 MiB")
+    arguments = {"plan_id": args.plan, "task_id": args.task, "caption": args.caption,
+                 "png_base64": base64.b64encode(data).decode("ascii")}
+    validate(arguments, TOOLS["swarm_screenshot"][1])
+    return arguments
+
+
 def main():
     p = argparse.ArgumentParser(prog="local-swarm")
     p.add_argument("--port", type=int, default=int(os.environ.get("SWARM_PORT", 7420)))
@@ -889,6 +933,9 @@ def main():
     g.add_argument("--base-revision", required=True)
     archive = s.add_parser("archive-status")
     archive.add_argument("--owner-file", required=True)
+    capture = s.add_parser("screenshot", help="publish a local PNG to a plan's timeline")
+    capture.add_argument("--owner-file", required=True)
+    add_screenshot_arguments(capture)
     a = p.parse_args()
     if a.mode == "mcp":
         sys.stdin.reconfigure(encoding="utf-8")
@@ -902,10 +949,16 @@ def main():
                             {"worker": a.worker, "revision": a.revision, "base_revision": a.base_revision})).decode())
     elif a.mode == "archive-status":
         print(encode(remote(a.port, get_owner(a.owner_file), "/archive-status", {})).decode())
+    elif a.mode == "screenshot":
+        try:
+            result = remote(a.port, get_owner(a.owner_file), "/rpc",
+                            {"name": "swarm_screenshot", "args": screenshot_arguments(a)})
+        except (OSError, RuntimeError, ValueError) as exc:
+            p.error(str(exc))
+        print(encode(result).decode())
     else:
         import math
         from catalog import CodexCatalog, resolve_codex
-        from engine import Engine
         from orchestrator import Orchestrator
         if any(not math.isfinite(value) or value < 0 for value in (a.idle_seconds, a.archive_days)):
             p.error("idle seconds and archive days must be finite nonnegative numbers")
@@ -963,7 +1016,8 @@ def main():
             return run_with_launcher(req, app, server.server_port, launchers[req["backend"]],
                                      timeout=req.get("timeout") or a.worker_timeout,
                                      codex_executable=worker_cli)
-        eng = Engine(state, Path(a.repo).resolve(), run, max_workers=a.max_workers, max_turns=a.max_turns)
+        eng = Engine(state, Path(a.repo).resolve(), run, max_workers=a.max_workers, max_turns=a.max_turns,
+                     worker_timeout=a.worker_timeout)
         app = Service(eng, get_owner(a.owner_file, True), secrets.token_urlsafe(32),
                       backends=("mock", *launchers), operator=secrets.token_urlsafe(24),
                       orchestrator=Orchestrator(state.with_suffix(state.suffix + ".plans"), eng), budget=budget,

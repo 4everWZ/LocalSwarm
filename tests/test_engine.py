@@ -1,4 +1,5 @@
 import os
+import runpy
 import sqlite3
 from contextlib import closing
 import subprocess
@@ -8,9 +9,11 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from engine import Engine
-from runner import run_process
+from runner import command, parse_result, run_process
+from swarm import Service
 
 
 def git(path, *args):
@@ -165,6 +168,63 @@ class EngineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "verifiers"):
             e.preview_merge("review")
 
+    def test_inherited_manual_worker_reads_live_checkout_and_resumes_without_worktree(self):
+        session = "70bc01ab-d74d-4c87-8178-14fb0a01cd03"
+        commands = []
+        note = self.repo / "local-note.txt"
+        note.write_text("First local draft")
+
+        def run(request):
+            argv, _ = command(request, 7420)
+            commands.append((argv, (Path(request["repo_path"]) / note.name).read_text()))
+            return {"session_id": session, "status": "paused" if len(commands) == 1 else "completed"}
+
+        engine = self.engine_with(run)
+        service = Service(engine, "owner", "view")
+        args = {"name": "reader", "role": "worker", "brief": "Read the live checkout",
+                "workspace": "inherit", "allowed_paths": []}
+        with self.assertRaisesRegex(ValueError, "no allowed write paths"):
+            service.tool("coordinator", "swarm_spawn", args | {"allowed_paths": ["allowed.txt"]})
+        with self.assertRaisesRegex(ValueError, "manual Codex or mock worker"):
+            service.tool("coordinator", "swarm_spawn", args | {"role": "verifier"})
+        member = engine.spawn("reader", "worker", args["brief"], [], "codex", "prior", workspace="inherit")
+        self.pump(lambda: engine.member_summary(["reader"])[0]["status"] == "paused")
+        self.assertEqual(Path(member["repo_path"]), self.repo.resolve())
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+        engine.close()
+        note.write_text("Updated live draft")
+        engine = self.engine_with(run)
+        engine.resume("reader", "next", "medium", None)
+        self.pump(lambda: len(commands) == 2 and not engine._get("reader")["active"])
+        self.assertIn("read-only", commands[0][0])
+        self.assertIn("read-only", commands[1][0])
+        self.assertEqual(commands[1][0][-2:], [session, "-"])
+        self.assertEqual([text for _, text in commands], ["First local draft", "Updated live draft"])
+        with self.assertRaisesRegex(ValueError, "read-only workspace cannot be merged"):
+            engine.preview_merge("reader")
+        report, = engine.maintain_worktrees({"reader": member["base_revision"]}, 20, 0)
+        self.assertEqual(report["reason"], "Inherited read-only checkout")
+        engine.cancel("reader")
+        self.assertEqual(git(self.repo, "status", "--short"), "?? local-note.txt")
+
+    @unittest.skipUnless(os.name == "nt", "native Windows launcher")
+    def test_windows_launcher_scopes_inherited_root_to_read_only(self):
+        launcher = Path(__file__).resolve().parents[1] / "examples" / "codex" / "windows_launcher.py"
+        main = runpy.run_path(str(launcher))["main"]
+        codex = self.root / "codex.exe"
+        codex.touch()
+        with (patch.dict(os.environ, {"LOCALSWARM_CODEX_EXE": str(codex), "LOCALSWARM_WORKSPACE": "inherit"}),
+              patch("pathlib.Path.cwd", return_value=self.repo), patch("subprocess.call", return_value=0) as launch,
+              patch.object(sys, "argv", [str(launcher), "codex", "-C", str(self.repo), "-s", "read-only", "exec"])):
+            self.assertEqual(main(), 0)
+            permissions = next(arg for arg in launch.call_args.args[0] if arg.startswith("permissions.localswarm="))
+            self.assertIn('":workspace_roots" = { "." = "read"', permissions)
+            self.assertIn("network = { enabled = false }", permissions)
+            sys.argv[5] = "workspace-write"
+            with self.assertRaisesRegex(SystemExit, "requires the read-only sandbox"):
+                main()
+            self.assertEqual(launch.call_count, 1)
+
     def test_turn_budget_caps_wake_loop(self):
         calls = []
         self.engine = Engine(self.db, self.repo, lambda req: calls.append(req), max_turns=1)
@@ -258,6 +318,52 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(received[0]["timed_out"])
         self.assertTrue(engine.wait_for_events(received[0]["next_seq"], timeout=0)["timed_out"])
 
+    def test_wait_stalls_only_after_queued_recipient_runs_and_parks_without_reply(self):
+        def run(request):
+            if request["actor"] == "alpha":
+                engine.post("alpha", ["beta"], "Waiting for beta", "waiting")
+            else:
+                self.release.wait(5)
+            return {}
+
+        engine = self.engine_with(run, max_workers=1)
+        self.spawn(engine, "alpha")
+        self.spawn(engine, "beta")
+        engine.tick()
+        engine._active["alpha"][1].result(timeout=3)
+        self.assertEqual(engine.member_summary(["beta"])[0]["status"], "queued")
+        self.assertEqual(engine.inbox("coordinator")["events"], [])
+        engine.tick()
+        self.assertEqual(engine.member_summary(["beta"])[0]["status"], "running")
+        self.assertFalse(engine.member_summary(["alpha"])[0]["stalled"])
+        self.release.set()
+        self.pump(lambda: engine.member_summary(["beta"])[0]["status"] == "idle")
+        alpha = engine.member_summary(["alpha"])[0]
+        self.assertTrue(alpha["stalled"])
+        engine.tick()
+        alert, = engine.inbox("coordinator")["events"]
+        self.assertEqual(alert["status"], "stalled")
+        self.assertIn(f"#{alpha['wait_seq']}", alert["content"])
+        engine.post("beta", ["alpha"], "Here is the answer")
+        engine.tick()
+        self.assertFalse(engine.member_summary(["alpha"])[0]["stalled"])
+
+    def test_wait_includes_manual_done_but_not_plan_done_or_provider_receipts(self):
+        engine = self.engine_with(lambda req: {"status": "done"})
+        self.spawn(engine, "manual")
+        engine.spawn("planned", "verifier", "Review", [], "mock", "fake", plan_id="review")
+        self.pump(lambda: all(row["status"] == "idle" for row in engine.member_summary()))
+        self.assertTrue(engine.wait_for_events(0, timeout=0)["timed_out"])
+        cursor = engine.latest_seq()
+        engine.post("planned", [], "Routine plan update", "done")
+        engine.post("manual", [], "Still working")
+        self.assertTrue(engine.wait_for_events(cursor, timeout=0)["timed_out"])
+        seq = engine.post("manual", [], "Findings ready", "done", plan_ids=("review",))
+        self.assertTrue(engine.wait_for_events(cursor, "review", timeout=0)["timed_out"])
+        result = engine.wait_for_events(cursor, timeout=0)
+        self.assertEqual([row["seq"] for row in result["events"]], [seq])
+        self.assertTrue(engine.wait_for_events(result["next_seq"], timeout=0)["timed_out"])
+
     def test_paused_session_does_not_wake_until_explicitly_resumed(self):
         calls = []
 
@@ -281,6 +387,34 @@ class EngineTest(unittest.TestCase):
         self.assertIn("pending until resumed", [item["content"] for item in calls[1]["events"]])
         history = engine._db.execute("SELECT prior_model,model FROM worker_route_history").fetchone()
         self.assertEqual(tuple(history), ("prior", "next"))
+
+    def test_quota_before_first_session_resumes_same_member_and_worktree(self):
+        calls = []
+
+        def run(request):
+            calls.append(request)
+            if len(calls) == 1:
+                return parse_result("codex", '{"type":"error","message":"429 quota reached"}', 1)
+            return {"session_id": "new-session", "content": "Private final reply"}
+
+        engine = self.engine_with(run)
+        member = engine.spawn("manual", "worker", "Produce findings", [], "codex", "prior")
+        with self.assertRaisesRegex(ValueError, "requires a Codex session"):
+            engine.resume("manual", "next", "medium", None)
+        self.pump(lambda: engine.member_summary(["manual"])[0]["status"] == "paused")
+        self.assertIsNone(engine._get("manual")["session_id"])
+        engine.close()
+        engine = self.engine_with(run)
+        engine.post("coordinator", ["manual"], "Please continue")
+        self.assertEqual(engine.tick()["launched"], [])
+        engine.resume("manual", "next", "medium", {"model": "coordinator", "reasoning_effort": "high"})
+        self.pump(lambda: engine._get("manual")["session_id"] == "new-session")
+        self.assertIsNone(calls[1]["session_id"])
+        argv, _ = command(calls[1], 7420)
+        self.assertEqual(argv[argv.index("exec") + 1], "--json")
+        self.assertEqual((calls[1]["model"], calls[1]["repo_path"]), ("next", member["repo_path"]))
+        self.assertEqual(engine._get("manual")["turns"], 2)
+        self.assertNotIn("Private final reply", [event["content"] for event in engine.read()])
 
     def test_cancellation_reaps_a_live_descendant_and_releases_the_slot(self):
         stamp = self.root / "tick.txt"

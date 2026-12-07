@@ -6,6 +6,7 @@ import sqlite3
 
 PAGE_SIZE = 50
 GRAPH_NODES = 32
+SCREENSHOT_PAGE_SIZE = 8
 MESSAGE = """(
     (source = 'board' AND (status IS NULL OR status <> 'plan'))
     OR source IS NULL
@@ -70,7 +71,8 @@ def last_statuses(db, position, names=None):
     return dict(db.execute(f"""
         WITH states AS (
             SELECT actor, max(seq) AS seq FROM events
-            WHERE seq <= :position AND status IS NOT NULL AND status NOT IN ('spawned', 'plan', 'merged', '')
+            WHERE seq <= :position AND status IS NOT NULL
+                AND status NOT IN ('spawned', 'plan', 'merged', 'screenshot', '')
                 {actor_filter}
             GROUP BY actor
             UNION ALL
@@ -113,6 +115,7 @@ class BoardAPI:
             "/board/plan": self.plan,
             "/board/task": self.task,
             "/board/review-history": self.review_history,
+            "/board/screenshots": self.screenshots,
             "/board/graph": self.graph,
         }
         return routes[path](query)
@@ -234,8 +237,33 @@ class BoardAPI:
         members = self.app.members(plan["plan_id"])
         with self.read_db() as db:
             latest = latest_sequence(db)
+            screenshots = self.screenshot_page(db, plan["plan_id"])
         return {"plan": {key: plan[key] for key in ("plan_id", "goal", "status", "coordinator")} |
-                {"tasks": tasks}, "members": members, "latest_seq": latest}
+                {"tasks": tasks}, "members": members, "screenshots": screenshots, "latest_seq": latest}
+
+    @staticmethod
+    def screenshot_page(db, plan_id, before=None):
+        rows = db.execute("""SELECT s.seq,s.task_id,s.width,s.height,e.actor,e.content AS caption,e.created_at
+            FROM screenshots s JOIN events e ON e.seq=s.seq
+            WHERE s.plan_id=? AND (? IS NULL OR s.seq<?) ORDER BY s.seq DESC LIMIT ?""",
+                          (plan_id, before, before, SCREENSHOT_PAGE_SIZE + 1)).fetchall()
+        return {"items": [dict(row) for row in rows[:SCREENSHOT_PAGE_SIZE]],
+                "next_before": rows[SCREENSHOT_PAGE_SIZE - 1]["seq"] if len(rows) > SCREENSHOT_PAGE_SIZE else None}
+
+    def screenshots(self, query):
+        plan_id = parameter(query, "plan_id")
+        if not plan_id:
+            raise ValueError("plan_id is required")
+        with self.read_db() as db:
+            return self.screenshot_page(db, plan_id, number(query, "before"))
+
+    def screenshot(self, query):
+        with self.read_db() as db:
+            row = db.execute("SELECT png FROM screenshots WHERE plan_id=? AND seq=?",
+                             (parameter(query, "plan_id"), number(query, "seq"))).fetchone()
+        if row is None:
+            raise KeyError("screenshot not found")
+        return row["png"]
 
     def selected_task(self, query):
         task_id = parameter(query, "task_id")

@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -248,6 +249,92 @@ class OrchestratorTest(unittest.TestCase):
         self.assertEqual(self.task("first")["source_revision"], original["revision"])
         self.assertEqual(self.task("first")["attempt"], 1)
         self.assertEqual(self.seen, [("first", "implementation", 1), ("first", "verifier", 1)])
+
+    def test_target_advances_cancels_queued_and_running_candidate_verifiers(self):
+        def advance():
+            git(self.repo, "commit", "--allow-empty", "-m", "External target update")
+            self.orch.tick()
+            self.assertEqual(self.task("first")["status"], "needs_reverify")
+            self.orch.tick()
+            self.assertEqual(self.task("first")["status"], "verifying")
+            return self.task("first")
+
+        dispatched = []
+        started = threading.Event()
+        hold = True
+        report = False
+
+        def run(req):
+            dispatched.append(req["actor"])
+            if hold:
+                if report:
+                    self.runner(req)
+                started.set()
+                req["cancel_event"].wait(12)
+                return {}
+            return self.runner(req)
+
+        self.orch.create("p", [item("first")])
+        self.pump(lambda: self.task("first")["status"] == "passed")
+        original = self.task("first")
+        self.eng.runner = run
+
+        queued = advance()
+        self.assertEqual(self.eng.member_summary([queued["verifier"]])[0]["status"], "queued")
+        running = advance()
+        self.assertTrue(self.eng.is_cancelled(queued["verifier"]))
+        self.eng.tick()
+        self.assertTrue(started.wait(4))
+        self.assertNotIn(queued["verifier"], dispatched)
+        self.assertEqual(self.task("first")["status"], "verifying")
+        cancel = self.eng._active[running["verifier"]][2]
+        reported = advance()
+        self.assertTrue(cancel.is_set())
+        with self.assertRaisesRegex(ValueError, "do not match the scheduled action"):
+            self.orch.report("p", "first", running["verifier"], running["revision"], "pass", "Late report")
+
+        started.clear()
+        report = True
+        self.eng.tick()
+        self.assertTrue(started.wait(4))
+        self.assertEqual(self.task("first")["status"], "verification_reported")
+        cancel = self.eng._active[reported["verifier"]][2]
+        latest = advance()
+        self.assertTrue(cancel.is_set())
+        hold = False
+        self.pump(lambda: self.task("first")["status"] == "passed")
+
+        final = self.task("first")
+        self.assertEqual((final["attempt"], final["source_revision"], final["revision"]),
+                         (1, original["revision"], latest["revision"]))
+        history = self.orch.review_history("p", "first")["reports"]
+        self.assertIn((reported["verifier"], "pass"), [(r["actor"], r["verdict"]) for r in history])
+        self.assertEqual([role for _, role, _ in self.seen].count("implementation"), 1)
+
+    def test_serve_timeout_applies_to_legacy_verifier_and_retry(self):
+        state = self.eng.db_path
+        self.orch.close()
+        self.orch = Orchestrator(state.with_suffix(state.suffix + ".plans"), self.eng)
+        self.orch.create("p", [item("first")])
+        self.orch.tick()
+        self.eng.tick()
+        self.eng.close()
+        initial = self.task("first")
+        self.assertEqual(initial["status"], "ready_for_verification")
+        self.orch.close()
+
+        entry = Path(__file__).resolve().parents[1] / "swarm.py"
+        subprocess.run([sys.executable, str(entry), "--port", "0", "serve", "--repo", str(self.repo),
+                        "--db", str(state), "--owner-file", str(self.root / "owner"),
+                        "--worker-timeout", "47", "--idle-seconds", ".1", "--archive-days", "0"],
+                       check=True, timeout=30, stdout=subprocess.DEVNULL)
+        self.eng = Engine(state, self.repo, self.runner)
+        self.orch = Orchestrator(state.with_suffix(state.suffix + ".plans"), self.eng)
+        task = self.task("first")
+        self.assertEqual((task["status"], task["attempt"]), ("blocked", 2))
+        self.assertEqual(self.eng._get(initial["verifier"])["timeout"], 47)
+        self.assertEqual(self.eng._get(task["worker"])["timeout"], 47)
+        self.assertEqual(self.eng._get(initial["worker"])["timeout"], 300)
 
     def test_restart_resumes_prepared_candidate_journal(self):
         self.orch.create("p", [item("first")])

@@ -114,6 +114,14 @@ main { padding-block:16px 24px }
 .overview-closed > summary { font-size:13px; font-weight:600; padding:5px 0 }
 .overview-closed > .overview-group { margin-top:4px }
 .overview-alert { padding:7px 0 0 }
+.screenshot-timeline { border-top:1px solid var(--line); margin-top:16px; padding-top:10px }
+.screenshot-timeline h3 { margin-bottom:6px }
+.screenshot-timeline button[aria-expanded=true] { background:var(--soft) }
+.screenshot-preview { margin:0 0 8px; background:var(--soft); border-radius:6px; padding:8px }
+.screenshot-preview-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px }
+.screenshot-preview-bar button { flex-shrink:0 }
+.screenshot-preview img { display:block; margin:auto; max-width:100%; max-height:min(55vh,540px); object-fit:contain }
+.screenshot-controls { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px }
 @media(max-width:700px) { .overview-grid { grid-template-columns:minmax(0,1fr) } }
 .task-list { margin:0 0 10px 16px }
 .task-details { display:grid; grid-template-columns:minmax(90px,auto) minmax(0,1fr); gap:4px 10px; margin:3px 6px 12px; font-size:13px }
@@ -239,6 +247,16 @@ main { padding-block:16px 24px }
 <h3 id="overview-members-title">Plan members</h3><div id="overview-members"></div>
 </section>
 </div>
+<section id="screenshot-timeline" class="screenshot-timeline" aria-labelledby="screenshot-title" hidden>
+<h3 id="screenshot-title">Screenshot timeline</h3>
+<figure id="screenshot-preview" class="screenshot-preview" hidden></figure>
+<ol id="screenshot-list" class="timeline"></ol>
+<div class="screenshot-controls">
+<button id="older-screenshots" type="button" hidden>Older screenshots</button>
+<button id="latest-screenshots" type="button" hidden>Latest screenshots</button>
+</div>
+<p id="screenshot-status" class="meta" role="status"></p>
+</section>
 </div>
 </div>
 </section>
@@ -267,6 +285,7 @@ const canConnect=location.protocol==="http:"||location.protocol==="https:" ? ["l
 const requests=new Map();
 let plans=[],planStale=false,openPlan=null,openTask=null,expandedTask=null;
 let reviewTrail=null;
+let screenshotHistory=null,screenshotSelection=null;
 let overview=null,overviewError=false,integratedOpen=false,earlierMembersOpen=false,planListScroll=0;
 let feedRows=new Map(),filterNames=[],planFilterIds=[],planFilter="";
 let feed=emptyFeed();
@@ -293,7 +312,7 @@ function normalMember(raw){
  if(!name)return null;
  const state=clean(raw.status);
  const status=raw.stalled?"Stalled":state.toLowerCase()==="running"||(!state&&raw.active)?"Running":state;
- return {name,role:clean(raw.role),status,backend:clean(raw.backend),
+ return {name,role:clean(raw.role),status,backend:clean(raw.backend),workspace:clean(raw.workspace),
   model:clean(raw.model),effort:clean(raw.reasoning_effort),lastMessage:seqOf(raw.last_message),
   turns:seqOf(raw.turns),maxTurns:seqOf(raw.max_turns),waiting:labels(raw.waiting_on)};
 }
@@ -445,6 +464,7 @@ function resetFeed(delay=0){
 function memberActivity(member){
  return [
   member.turns!==null&&member.maxTurns!==null?member.turns+" / "+member.maxTurns+" turns":"",
+  member.workspace==="inherit"?"Shared checkout · read-only":"",
   member.lastMessage!==null?"Latest message #"+member.lastMessage:"",
   member.waiting.length?"Waiting on "+member.waiting.join(", "):"",
  ].filter(Boolean).join(" · ");
@@ -760,6 +780,57 @@ function renderPlanMembers(plan,members){
   roster.append(details);
  }
 }
+function closeScreenshot(){
+ const preview=byId("screenshot-preview");
+ preview.querySelector("img")?.removeAttribute("src");
+ preview.replaceChildren();preview.hidden=true;
+ screenshotSelection=null;
+ for(const button of byId("screenshot-list").querySelectorAll('[aria-expanded="true"]')){
+  button.setAttribute("aria-expanded","false");
+ }
+}
+function showScreenshot(item,button){
+ const alreadyOpen=screenshotSelection===item.seq;
+ closeScreenshot();
+ if(alreadyOpen)return;
+ screenshotSelection=item.seq;
+ const preview=byId("screenshot-preview"),img=node("img"),bar=node("figcaption",undefined,"screenshot-preview-bar");
+ const caption=node("strong",item.caption),close=node("button","Close preview");
+ close.type="button";
+ close.addEventListener("click",()=>{
+  closeScreenshot();restoreDisclosureFocus(byId("screenshot-list"),"screenshot-"+item.seq);
+ });
+ bar.append(caption,close);
+ img.alt=item.caption;
+ img.decoding="async";
+ img.addEventListener("error",()=>{
+  if(img.isConnected&&screenshotSelection===item.seq){img.remove();caption.textContent="Screenshot could not be loaded. Close it and try again.";}
+ });
+ const query=new URLSearchParams({plan_id:openPlan,seq:String(item.seq)});
+ img.src="/board/screenshot?"+query;
+ preview.replaceChildren(bar,img);preview.hidden=false;
+ button.setAttribute("aria-expanded","true");
+ preview.scrollIntoView({block:"nearest"});
+}
+function renderScreenshots(){
+ const page=screenshotHistory||overview?.screenshots;
+ const items=page?.items||[],list=byId("screenshot-list");
+ byId("screenshot-timeline").hidden=!items.length;
+ byId("older-screenshots").hidden=page?.next_before==null;
+ byId("latest-screenshots").hidden=!screenshotHistory;
+ if(screenshotSelection!==null&&!items.some(item=>item.seq===screenshotSelection))closeScreenshot();
+ const focusedSeq=list.contains(document.activeElement)?document.activeElement.dataset.disclosure:null;
+ list.replaceChildren(...items.map(item=>{
+  const li=node("li"),button=node("button",undefined,"member-row");
+  button.type="button";button.dataset.disclosure="screenshot-"+item.seq;
+  button.setAttribute("aria-expanded",String(item.seq===screenshotSelection));
+  button.setAttribute("aria-controls","screenshot-preview");
+  button.append(node("strong",item.caption),node("span",[item.task_id,item.actor,timeString(item.created_at)].filter(Boolean).join(" · "),"meta"));
+  button.addEventListener("click",()=>showScreenshot(item,button));
+  li.append(button);return li;
+ }));
+ if(focusedSeq)restoreDisclosureFocus(list,focusedSeq);
+}
 function renderOverview(){
  const note=byId("overview-note"), retry=byId("overview-retry");
  note.hidden=Boolean(overview)&&!overviewError;
@@ -809,6 +880,7 @@ function renderOverview(){
  taskArea.replaceChildren(frag);
  restoreDisclosureFocus(taskArea,focusKey);
  renderPlanMembers(plan,members);
+ renderScreenshots();
 }
 function renderPlans(){
  byId("plan-index").hidden=openPlan!==null;
@@ -852,6 +924,9 @@ function cancelView(){
  clearInteraction();
  clearInterval(pollTimer);pollTimer=null;
  stopReplay();
+ closeScreenshot();screenshotHistory=null;
+ byId("screenshot-status").textContent="";
+ byId("older-screenshots").disabled=false;
 }
 async function request(key,endpoint,params,apply,failed){
  if(suspended||(!canConnect&&!isDemo))return;
@@ -967,7 +1042,7 @@ function loadPlan(){
   if(!bootstrapped)lastSeen=Math.max(lastSeen,data.latest_seq);
   const plan=normalPlan(data.plan);
   if(!plan)throw new Error("Missing plan overview");
-  overview={plan,members:Array.isArray(data.members)?data.members:[]};
+  overview={plan,members:Array.isArray(data.members)?data.members:[],screenshots:data.screenshots};
   overviewError=false;
   renderOverview();
   if(openTask&&!requests.has("task"))loadTask();
@@ -1197,6 +1272,21 @@ function demoResponse(endpoint,params){
 }
 byId("back-plans").addEventListener("click",backToPlans);
 byId("overview-retry").addEventListener("click",loadPlan);
+byId("older-screenshots").addEventListener("click",()=>{
+ const before=(screenshotHistory||overview?.screenshots)?.next_before;
+ if(before==null)return;
+ const status=byId("screenshot-status"),button=byId("older-screenshots");
+ button.disabled=true;status.textContent="Loading screenshots…";
+ request("screenshots","screenshots",{plan_id:openPlan,before},data=>{
+  screenshotHistory=data;status.textContent="";button.disabled=false;renderScreenshots();
+  byId("screenshot-list").querySelector("button")?.focus({preventScroll:true});
+ },()=>{button.disabled=false;status.textContent="Screenshots could not be loaded. Try again.";});
+});
+byId("latest-screenshots").addEventListener("click",()=>{
+ abortRequest("screenshots");screenshotHistory=null;closeScreenshot();
+ byId("screenshot-status").textContent="";byId("older-screenshots").disabled=false;
+ renderScreenshots();byId("screenshot-list").querySelector("button")?.focus({preventScroll:true});
+});
 byId("plan-messages").addEventListener("click",()=>{
  if(!openPlan)return;
  planFilter=openPlan;updatePlanFilter(planFilterIds);
@@ -1225,6 +1315,10 @@ document.addEventListener("visibilitychange",()=>{
  if(document.hidden){
   clearTimeout(refreshTimer);refreshTimer=null;
   abortRequest("plans");abortRequest("plan");abortRequest("task");abortRequest("history");
+  if(requests.has("screenshots")){
+   abortRequest("screenshots");byId("older-screenshots").disabled=false;byId("screenshot-status").textContent="";
+  }
+  closeScreenshot();
  }else {
   scheduleRefresh();
   if(activeTab==="plans"&&reviewTrail&&!reviewTrail.page)loadReviewHistory(reviewTrail.trail);

@@ -1,5 +1,6 @@
 """User-level Windows MCP entrypoint with one LocalSwarm service per Git checkout."""
 
+import argparse
 from contextlib import closing, contextmanager
 import hashlib
 from http.client import HTTPConnection, HTTPException
@@ -25,7 +26,7 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_
 START_TIMEOUT = 17
 LEASE_INTERVAL = 20
 sys.path.insert(0, str(RUNTIME))
-from swarm import COORDINATOR_TOOLS, TASK_LEVELS, TOOLS, validate
+from swarm import COORDINATOR_TOOLS, TASK_LEVELS, TOOLS, add_screenshot_arguments, screenshot_arguments, validate
 
 
 class ServiceDraining(RuntimeError):
@@ -288,7 +289,7 @@ class ChatLease:
 
 def call_tool(repo, name, arguments, lease):
     # Discovery and ordinary read calls never wake a sleeping checkout.
-    may_start = (name in ("swarm_plan", "swarm_spawn", "swarm_plan_amend", "swarm_resume")
+    may_start = (name in ("swarm_plan", "swarm_spawn", "swarm_plan_amend", "swarm_resume", "swarm_screenshot")
                  or name == "swarm_policy" and "coordinator" in arguments)
     if not may_start:
         state = project_state(repo)
@@ -371,5 +372,17 @@ def bridge(cwd, lease):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--supervise"]:
         supervise()
+    elif sys.argv[1:2] == ["screenshot"]:
+        parser = argparse.ArgumentParser(prog="global-swarm-windows.py screenshot")
+        add_screenshot_arguments(parser)
+        lease = ChatLease()
+        try:
+            result = call_tool(git_checkout(Path.cwd()), "swarm_screenshot",
+                               screenshot_arguments(parser.parse_args(sys.argv[2:])), lease)
+            print(json.dumps(result, ensure_ascii=False))
+        except (OSError, ValueError, RuntimeError, HTTPException, subprocess.SubprocessError) as exc:
+            parser.error(str(exc))
+        finally:
+            lease.close()
     else:
         stdio()
