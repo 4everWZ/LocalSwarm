@@ -192,7 +192,8 @@ class BoardAPI:
                 UNION SELECT value FROM events JOIN json_each(events.mentions) WHERE value <> ''
                 ORDER BY 1
             """)]
-        return dict(members=members, names=names, latest_seq=latest)
+        return dict(members=members, names=names, latest_seq=latest,
+                    coordinator_runtime=self.coordinator_runtime())
 
     def plan_options(self, _query):
         if self.orchestrator is None:
@@ -228,7 +229,9 @@ class BoardAPI:
         plan = self.selected_plan(query)
         tasks = []
         for task in plan["tasks"]:
-            summary = {key: task[key] for key in ("id", "status", "integrated", "waiting_on", "worker", "verifier")}
+            summary = {key: task[key] for key in (
+                "id", "status", "integrated", "waiting_on", "worker", "verifier", "dependencies", "attempt"
+            )}
             summary["topic"] = task.get("topic")
             if task["status"] in ("blocked", "needs_reverify", "canceled") and task["evidence"]:
                 line = " ".join(task["evidence"].split())
@@ -239,7 +242,8 @@ class BoardAPI:
             latest = latest_sequence(db)
             screenshots = self.screenshot_page(db, plan["plan_id"])
         return {"plan": {key: plan[key] for key in ("plan_id", "goal", "status", "coordinator")} |
-                {"tasks": tasks}, "members": members, "screenshots": screenshots, "latest_seq": latest}
+                {"tasks": tasks}, "members": members, "screenshots": screenshots, "latest_seq": latest,
+                "coordinator_runtime": self.coordinator_runtime(), "usage": self.usage(plan["plan_id"])}
 
     @staticmethod
     def screenshot_page(db, plan_id, before=None):
@@ -277,7 +281,30 @@ class BoardAPI:
 
     def task(self, query):
         task = self.selected_task(query)
-        result = {"task": task}
+        plan_id = parameter(query, "plan_id")
+        members = tuple(name for name in (task["worker"], task["verifier"]) if name)
+        with self.read_db() as db:
+            sessions = list(db.execute(
+                "SELECT name, role, model, reasoning_effort, session_id, repo_path, workspace "
+                "FROM workers WHERE plan_id = ? AND name IN (?, ?)", (plan_id, task["worker"], task["verifier"])
+            ))
+            events = []
+            if members:
+                # Only events explicitly associated with this plan and the current task members.
+                events = list(db.execute(
+                    "SELECT * FROM events WHERE " + self.engine.event_plan_sql() + " AND "
+                    "(actor IN (:worker,:verifier) OR EXISTS (SELECT 1 FROM json_each(mentions) "
+                    "WHERE value IN (:worker,:verifier))) ORDER BY seq DESC LIMIT 10",
+                    {"plan_id": plan_id, "worker": task["worker"], "verifier": task["verifier"]},
+                ))
+            screenshots = db.execute(
+                "SELECT s.seq,s.task_id,s.width,s.height,e.actor,e.content AS caption,e.created_at "
+                "FROM screenshots s JOIN events e ON e.seq=s.seq "
+                "WHERE s.plan_id=? AND s.task_id=? ORDER BY s.seq DESC LIMIT ?", (plan_id, task["id"], SCREENSHOT_PAGE_SIZE)
+            ).fetchall()
+        result = {"task": task, "sessions": [dict(row) for row in sessions],
+                  "timeline": [self.engine._event(row) for row in reversed(events)],
+                  "artifacts": [dict(row) for row in screenshots]}
         if task["status"] == "passed" and not task["integrated"]:
             try:
                 preview = self.app.integration_preview(task["worker"])
@@ -292,6 +319,14 @@ class BoardAPI:
                 else:
                     result["integration_unavailable"] = True
         return result
+
+    def coordinator_runtime(self):
+        reader = getattr(self.app, "coordinator_status", None)
+        return reader() if callable(reader) else None
+
+    def usage(self, plan_id=None):
+        reader = getattr(self.app, "usage_summary", None)
+        return reader(plan_id=plan_id) if callable(reader) else None
 
     def review_history(self, query):
         task = self.selected_task(query)
