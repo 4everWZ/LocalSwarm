@@ -101,6 +101,25 @@ class BoardTest(unittest.TestCase):
             self.assertTrue(changed["integration_unavailable"])
             self.assertNotIn("integration", changed)
 
+    def test_mission_details_project_dependencies_sessions_and_events_without_cross_plan_leaks(self):
+        self.orchestrator.tick()
+        alpha, _ = self.orchestrator._names("alpha", "build", 1)
+        beta, _ = self.orchestrator._names("beta", "build", 1)
+        self.engine.post("coordinator", [alpha], "Alpha evidence", plan_ids=("alpha",))
+        self.engine.post("coordinator", [beta], "Beta evidence", plan_ids=("beta",))
+        query = {"plan_id": ["alpha"], "task_id": ["build"]}
+        overview = self.board.plan({"plan_id": ["alpha"]})
+        self.assertEqual(overview["plan"]["tasks"][0]["dependencies"], [])
+        self.assertEqual(overview["plan"]["tasks"][0]["attempt"], 1)
+        selected = self.board.task(query)
+        self.assertIn(alpha, [row["name"] for row in selected["sessions"]])
+        self.assertNotIn(beta, [row["name"] for row in selected["sessions"]])
+        self.assertIn("Alpha evidence", [event["content"] for event in selected["timeline"]])
+        self.assertNotIn("Beta evidence", [event["content"] for event in selected["timeline"]])
+        self.assertTrue(all(set(row) == {"name", "role", "model", "reasoning_effort", "session_id",
+                                       "repo_path", "workspace"} for row in selected["sessions"]))
+        self.assertEqual(selected["artifacts"], [])
+
     def test_task_review_history_keeps_prior_reports_paged_and_scoped(self):
         with self.orchestrator._transaction():
             self.orchestrator._db.executemany(
