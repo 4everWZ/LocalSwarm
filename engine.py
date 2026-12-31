@@ -18,6 +18,7 @@ import uuid
 import zlib
 
 from integration import Integration
+from coordinator import ManagedCoordinator, TurnUsage
 
 if os.name == "nt":
     import msvcrt
@@ -40,12 +41,13 @@ PNG_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
 
 
 class Engine:
-    def __init__(self, db_path, repo_path, runner, max_workers=4, max_turns=8, worker_timeout=300):
+    def __init__(self, db_path, repo_path, runner, max_workers=4, max_turns=8, worker_timeout=300, *, managed_available=False):
         if min(max_workers, max_turns, worker_timeout) < 1:
             raise ValueError("worker limits and timeout must be positive")
         self.db_path = Path(db_path).resolve()
         self.repo_path = Path(repo_path).resolve()
         self.runner = runner
+        self.managed_available = managed_available
         self.max_workers, self.max_turns = max_workers, max_turns
         self.worker_timeout = worker_timeout
         self._lock = threading.RLock()
@@ -112,10 +114,15 @@ class Engine:
                                    ("archive_state", "TEXT NOT NULL DEFAULT 'live'"), ("plan_id", "TEXT"),
                                    ("cancelled", "INTEGER NOT NULL DEFAULT 0"),
                                    ("paused", "INTEGER NOT NULL DEFAULT 0"), ("timeout", "INTEGER"),
-                                   ("workspace", "TEXT NOT NULL DEFAULT 'isolated'")):
+                                   ("workspace", "TEXT NOT NULL DEFAULT 'isolated'"),
+                                   ("task_id", "TEXT"), ("plan_attempt", "INTEGER")):
                 if column not in worker_columns:
                     self._db.execute(f"ALTER TABLE workers ADD COLUMN {column} {schema}")
+            self.usage = TurnUsage(self._db)
+            self.coordinator = ManagedCoordinator(self)
             with self._txn():
+                self.usage.reconcile()
+                self.coordinator.reconcile()
                 for row in self._db.execute("SELECT name,active FROM workers WHERE active IS NOT NULL AND NOT cancelled").fetchall():
                     self._insert(row["name"], [], f"Interrupted run {row['active']}; claimed events will not be replayed.", "interrupted")
                 self._db.execute("UPDATE workers SET active=NULL WHERE active IS NOT NULL")
@@ -176,7 +183,7 @@ class Engine:
 
     def spawn(self, name, role, brief, allowed_paths, backend, model,
               review_worker=None, review_revision=None, reasoning_effort=None, coordinator=None, *,
-              plan_id=None, timeout=None, pinned_revision=None, workspace="isolated"):
+              plan_id=None, timeout=None, pinned_revision=None, workspace="isolated", task_id=None, plan_attempt=None):
         if (not isinstance(name, str) or name.lower() in {"operator", "coordinator"}
                 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", name)):
             raise ValueError("invalid worker name")
@@ -223,10 +230,10 @@ class Engine:
                 cursor = self._db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0]
                 self._db.execute("""INSERT INTO workers
                     (name, role, brief, allowed_paths, backend, model, repo_path, base_revision, cursor,
-                     reasoning_effort, coordinator, plan_id, timeout, workspace) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     reasoning_effort, coordinator, plan_id, timeout, workspace, task_id, plan_attempt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (name, role, brief, json.dumps(allowed), backend, model, str(location), base, cursor,
                      reasoning_effort, json.dumps(coordinator) if coordinator is not None else None,
-                     plan_id, timeout if timeout is not None else self.worker_timeout, workspace))
+                     plan_id, timeout if timeout is not None else self.worker_timeout, workspace, task_id, plan_attempt))
                 self._insert("operator", [name], brief, "spawned")
             return self._get(name)
 
@@ -612,7 +619,7 @@ class Engine:
     def has_work(self):
         """Use after tick. Unexamined rows can conservatively keep the service awake."""
         with self._lock:
-            return bool(self._active or self._db.execute(
+            return bool((self.managed_available and self.coordinator.has_work()) or self._active or self._db.execute(
                 "SELECT 1 FROM workers WHERE NOT cancelled AND NOT paused "
                 "AND cursor < (SELECT max(seq) FROM events) LIMIT 1"
             ).fetchone())
@@ -790,7 +797,59 @@ class Engine:
                     self._insert("operator", ["coordinator"], f"No listed recipient can advance these waits: {posts}.",
                                  "stalled", "board", plan_ids=plans)
 
+    def capture_provider_event(self, run_id, event, *, managed=False):
+        with self._lock, self._txn():
+            self.usage.capture(run_id, event)
+            if managed:
+                self.coordinator.provider_event(run_id, event)
+            elif isinstance(event,dict) and isinstance(event.get("session_id"),str):
+                self._db.execute("""UPDATE workers SET session_id=coalesce(session_id,?)
+                    WHERE active=? AND (session_id IS NULL OR session_id=?)""",
+                    (event["session_id"],run_id,event["session_id"]))
+        self.changed.set()
+
+    def coordinator_status(self):
+        with self._lock:
+            return {**self.coordinator.status(), "available": self.managed_available}
+
+    def coordinator_receipt(self, request_id):
+        with self._lock:
+            return self.coordinator.receipt(request_id)
+
+    def usage_summary(self, plan_id=None):
+        with self._lock:
+            return self.usage.summary(plan_id)
+
+    def replay_coordinator_start(self, model, effort, brief, request_id):
+        with self._lock:
+            return self.coordinator.replay(request_id,"start",[model,effort,brief])
+
+    def start_coordinator(self, model, effort, brief, request_id):
+        if not self.managed_available:
+            raise ValueError("managed coordinator requires the explicit Codex app-server runtime")
+        with self._lock, self._txn():
+            return self.coordinator.start(model, effort, brief, request_id)
+
+    def message_coordinator(self, content, request_id):
+        if not self.managed_available:
+            raise ValueError("managed coordinator requires the explicit Codex app-server runtime")
+        with self._lock:
+            with self._txn():
+                status, steer = self.coordinator.message(content, request_id)
+            if steer and self.coordinator.active:
+                self.coordinator.active[3].put(steer)
+            return status
+
+    def stop_coordinator(self, request_id):
+        with self._lock:
+            with self._txn():
+                status, stopped = self.coordinator.stop(request_id)
+            if stopped and self.coordinator.active:
+                self.coordinator.active[2].set()
+            return status
+
     def _finish(self, worker, run_id, future):
+        result = None
         try:
             result = future.result() or {}
             if not isinstance(result, dict):
@@ -807,10 +866,12 @@ class Engine:
                 any(not isinstance(target, str) for target in mentions)):
                 raise TypeError("invalid runner result fields")
         except Exception:
+            result = None
             session, content, mentions, status = None, "Worker runner failed. Check the local launcher.", [], "failed"
         with self._txn():
             saved = self._get(worker)
             if saved["cancelled"]:
+                self.usage.finish(run_id, "cancelled", result)
                 self._db.execute("UPDATE workers SET active=NULL,session_id=coalesce(session_id,?) WHERE name=? AND active=?",
                                  (session, worker, run_id))
                 return
@@ -827,6 +888,7 @@ class Engine:
             update = self._db.execute("""UPDATE workers SET active=NULL,session_id=coalesce(?,session_id),paused=?
                                         WHERE name=? AND active=?""", (session, status == "paused", worker, run_id))
             if update.rowcount:
+                self.usage.finish(run_id, status, result)
                 if waiting_seq and saved["turns"] >= self.max_turns:
                     self._insert(worker, ["coordinator"], f"Turn limit reached while waiting at post #{waiting_seq}.",
                                  "limited", "board")
@@ -847,6 +909,8 @@ class Engine:
                     self._finish(name, run_id, future)
                     del self._active[name]
                     reaped.append(name)
+            if self.managed_available or self.coordinator.active:
+                self.coordinator.tick()
             through = self.latest_seq()
             candidates = self._db.execute(
                 "SELECT * FROM workers WHERE active IS NULL AND NOT cancelled AND NOT paused AND cursor<? ORDER BY name",
@@ -866,7 +930,7 @@ class Engine:
                             self._insert(name, ["coordinator"], "Turn limit reached; no provider call was made.",
                                          "limited", "board")
                     continue
-                if len(self._active) >= self.max_workers:
+                if len(self._active) + int(self.coordinator.active is not None) >= self.max_workers:
                     continue
                 try:
                     self.ensure_worktree(worker)
@@ -877,13 +941,16 @@ class Engine:
                                      "blocked", "board")
                     continue
                 run_id = uuid.uuid4().hex
+                cancel = threading.Event()
+                request = {**worker, "actor": name, "active": run_id, "run_id": run_id, "events": events,
+                           "attempt": worker["turns"] + 1, "cancel_event": cancel,
+                           "timeout": worker["timeout"] or self.worker_timeout,
+                           "provider_event": lambda event, run_id=run_id: self.capture_provider_event(run_id, event)}
                 with self._txn():
                     self._db.execute("UPDATE workers SET cursor=?,active=?,turns=turns+1,archive_since=NULL WHERE name=?",
                                      (through, run_id, name))
+                    self.usage.begin(request)
                     self._insert(name, [], "", "running")
-                cancel = threading.Event()
-                request = {**worker, "actor": name, "active": run_id, "run_id": run_id, "events": events,
-                           "cancel_event": cancel, "timeout": worker["timeout"] or self.worker_timeout}
                 try:
                     future = self._pool.submit(self.runner, request)
                 except Exception as exc:
@@ -956,12 +1023,18 @@ class Engine:
                 return
             self._closed = True
             self._event_ready.notify_all()
+            if self.coordinator.active:
+                self.coordinator.active[2].set()
         self._pool.shutdown(wait=True)
         with self._lock:
             try:
                 for name, (run_id, future, _cancel) in list(self._active.items()):
                     self._finish(name, run_id, future)
                 self._active.clear()
+                if self.coordinator.active:
+                    run_id, future, _, _ = self.coordinator.active
+                    self.coordinator.finish(run_id, future)
+                    self.coordinator.active = None
             finally:
                 self._db.close()
                 self._file.close()

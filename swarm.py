@@ -51,6 +51,16 @@ TASK = schema({"id": STR, "dependencies": STRS, "role": STR,
                "topic": {"type": "string", "maxLength": 120}},
               ("id", "dependencies", "role", "backend", "allowed_paths", "criterion"))
 TOOLS = {
+    "swarm_coordinator_start": ("Explicitly start or resume the one LocalSwarm-owned Codex coordinator thread.",
+                    schema({"coordinator": COORDINATOR, "brief": STR, "request_id": STR},
+                           ("coordinator","brief","request_id"))),
+    "swarm_coordinator_status": ("Read managed coordinator state (does not dispatch).", schema({})),
+    "swarm_coordinator_message": ("Send an operator input to the bound coordinator thread, idempotently.",
+                    schema({"content": STR, "request_id": STR}, ("content","request_id"))),
+    "swarm_coordinator_stop": ("Stop the managed coordinator, retaining state and evidence.",
+                    schema({"request_id": STR}, ("request_id",))),
+    "swarm_usage": ("Read actual provider usage for known attempts; unknown is not zero.",
+                    schema({"plan_id": STR})),
     "swarm_plan": ("Create a dependency plan for the authorized local work.",
                    schema({"plan_id": STR, "goal": STR, "coordinator": COORDINATOR,
                            "tasks": {"type": "array", "maxItems": 64, "items": TASK}},
@@ -110,6 +120,9 @@ TOOLS = {
                     schema({"worker_name": STR}, ("worker_name",))),
 }
 COORDINATOR_TOOLS = tuple(name for name in TOOLS if name != "swarm_report")
+MANAGED_OPERATOR_TOOLS = frozenset(("swarm_coordinator_start","swarm_coordinator_stop","swarm_coordinator_message"))
+MANAGED_COORDINATOR_TOOLS = tuple(name for name in COORDINATOR_TOOLS
+                                  if name not in MANAGED_OPERATOR_TOOLS and name != "swarm_wait")
 
 
 def validate(data, spec):
@@ -208,7 +221,7 @@ class Service:
 
     def add_actor(self, token, name):
         with self.actor_lock:
-            self.actors[token] = name
+            self.actors[token] = "managed-coordinator" if name == "coordinator" else name
 
     def remove_actor(self, token):
         with self.actor_lock:
@@ -434,6 +447,10 @@ class Service:
         if self.catalog is None or "codex" not in self.backends:
             raise ValueError("Enable a Codex launcher and model catalog to run this saved assignment")
         model, effort = req["model"], req.get("reasoning_effort")
+        if req.get("role") == "coordinator":
+            assigned = Budget(model, effort)
+            self.codex_models(assigned, executable=executable)
+            return model, effort
         snapshot = req.get("coordinator")
         if snapshot is None:
             if self.budget is None:
@@ -483,9 +500,14 @@ class Service:
                 self.orchestrator.summary(plan_id, compact=True)
                 names = [member["name"] for member in self.engine.members() if member["plan_id"] == plan_id]
             members = self.engine.member_summary(names=names)
-            if plan_id is None and (members or self.engine.read(0, actor="coordinator", limit=1)):
-                members.insert(0, {"name": "coordinator", "role": "coordinator", "status": "coordinating",
-                                   "active": False, "waiting_on": [], "last_message": None})
+            managed = self.coordinator_status()
+            if plan_id is None and (managed["enabled"] or managed["session_id"] or members or
+                                    self.engine.read(0, actor="coordinator", limit=1)):
+                members.insert(0, {"name": "coordinator", "role": "coordinator",
+                                   "status": managed["phase"] if managed["model"] else "coordinating",
+                                   "active": managed["phase"]=="running", "waiting_on": [],
+                                   "last_message": None, "model": managed["model"],
+                                   "reasoning_effort": managed["reasoning_effort"]})
             return members
 
     def publish_plan_events(self):
@@ -497,12 +519,63 @@ class Service:
             if keys:
                 self.orchestrator.ack_outbox(keys)
 
+    def coordinator_status(self):
+        return self.engine.coordinator_status()
+
+    def usage_summary(self, plan_id=None):
+        if plan_id is not None:
+            with self.lock:
+                if self.orchestrator is None:
+                    raise ValueError("plan service unavailable")
+                self.orchestrator.summary(plan_id, compact=True)
+        return self.engine.usage_summary(plan_id)
+
     def tool(self, actor, name, args, *, disconnected=None):
         if name not in TOOLS:
             raise ValueError("unknown tool")
         validate(args, TOOLS[name][1])
+        if actor == "managed-coordinator":
+            if name not in MANAGED_COORDINATOR_TOOLS:
+                raise PermissionError("managed coordinator cannot perform this operator action")
+            state = self.coordinator_status()
+            if name in ("swarm_plan","swarm_spawn","swarm_plan_amend","swarm_resume",
+                        "swarm_cancel","board_post","swarm_screenshot") and (
+                        not state["enabled"] or state["phase"] != "running"):
+                raise PermissionError("managed coordinator turn is not active")
+            actor = "coordinator"
+            if name in ("swarm_plan","swarm_spawn","swarm_plan_amend","swarm_resume"):
+                bound = {"model":state["model"], "reasoning_effort":state["reasoning_effort"]}
+                if args.get("coordinator", bound) != bound:
+                    raise ValueError("use the saved managed coordinator budget")
+                args = {**args, "coordinator":bound}
+                if name == "swarm_spawn":
+                    if args.get("backend","codex") != "codex":
+                        raise ValueError("managed delegation is Codex-only")
+                    args["backend"] = "codex"
+                if any(t.get("backend") != "codex" or t.get("verifier_backend","codex") != "codex"
+                       for t in args.get("tasks", [])):
+                    raise ValueError("managed delegation and verification are Codex-only")
         if name not in WORKER_TOOLS and actor != "coordinator":
             raise PermissionError("coordinator action only")
+        if name == "swarm_coordinator_status":
+            return self.coordinator_status()
+        if name == "swarm_usage":
+            return self.usage_summary(args.get("plan_id"))
+        if name == "swarm_coordinator_start":
+            budget = self.coordinator_budget(args)
+            if self.engine.replay_coordinator_start(budget.model,budget.effort,args["brief"],args["request_id"]):
+                return {**self.coordinator_status(),"receipt":self.engine.coordinator_receipt(args["request_id"])}
+            if not self.engine.managed_available:
+                raise ValueError("enable the explicit Codex app-server runtime first")
+            self.codex_models(budget)
+            self.engine.start_coordinator(budget.model, budget.effort, args["brief"], args["request_id"])
+            return {**self.coordinator_status(),"receipt":self.engine.coordinator_receipt(args["request_id"])}
+        if name == "swarm_coordinator_message":
+            self.engine.message_coordinator(args["content"],args["request_id"])
+            return {**self.coordinator_status(),"receipt":self.engine.coordinator_receipt(args["request_id"])}
+        if name == "swarm_coordinator_stop":
+            self.engine.stop_coordinator(args["request_id"])
+            return {**self.coordinator_status(),"receipt":self.engine.coordinator_receipt(args["request_id"])}
         if name == "swarm_plan":
             return self.submit_plan(args)
         if name == "swarm_spawn":
@@ -830,7 +903,7 @@ def remote(port, token, path, data):
         raise RuntimeError(json.load(e).get("error", "local service error")) from None
 
 
-def bridge(port, token, coordinator):
+def bridge(port, token, coordinator, *, managed=False):
     protocols = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
     for row in sys.stdin:
         req = None
@@ -851,7 +924,7 @@ def bridge(port, token, coordinator):
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                names = COORDINATOR_TOOLS if coordinator else WORKER_TOOLS
+                names = MANAGED_COORDINATOR_TOOLS if managed else (COORDINATOR_TOOLS if coordinator else WORKER_TOOLS)
                 result = {"tools": [dict(name=n, description=TOOLS[n][0], inputSchema=TOOLS[n][1])
                                     for n in names]}
             elif method == "tools/call":
@@ -916,6 +989,7 @@ def main():
     start.add_argument("--db", required=True)
     start.add_argument("--owner-file", required=True)
     start.add_argument("--codex-launcher", type=Path)
+    start.add_argument("--codex-app-server", action="store_true", help="explicitly enable persistent Codex app-server turns")
     start.add_argument("--claude-launcher", type=Path)
     start.add_argument("--coordinator-model")
     start.add_argument("--coordinator-reasoning-effort")
@@ -929,6 +1003,7 @@ def main():
     start.add_argument("--task-timeout", action="append", default=[], metavar="LEVEL=SECONDS")
     m = s.add_parser("mcp")
     m.add_argument("--owner-file")
+    m.add_argument("--managed-coordinator", action="store_true")
     g = s.add_parser("merge")
     g.add_argument("worker")
     g.add_argument("--revision", required=True)
@@ -945,7 +1020,9 @@ def main():
         token = get_owner(a.owner_file) if a.owner_file else os.environ.get("SWARM_ACTOR_TOKEN", "")
         if not token:
             p.error("provide --owner-file or injected worker capability")
-        bridge(a.port, token, bool(a.owner_file))
+        if a.owner_file and a.managed_coordinator:
+            p.error("managed coordinator uses an injected capability, not the owner key")
+        bridge(a.port, token, bool(a.owner_file), managed=a.managed_coordinator)
     elif a.mode == "merge":
         print(encode(remote(a.port, getpass.getpass("Operator code: "), "/operator-merge",
                             {"worker": a.worker, "revision": a.revision, "base_revision": a.base_revision})).decode())
@@ -989,6 +1066,8 @@ def main():
             catalog = CodexCatalog(executable, resolver=resolver) if executable else None
         except (OSError, ValueError) as exc:
             p.error(str(exc))
+        if a.codex_app_server and not a.codex_launcher:
+            p.error("--codex-app-server requires an explicitly provisioned Codex launcher")
         if a.claude_launcher and (budget is not None or a.codex_launcher):
             p.error("use a separate service for Claude workers without a Codex model budget")
         launchers = {name: launcher.resolve(strict=True) for name, launcher in
@@ -1017,9 +1096,9 @@ def main():
                 raise ValueError("Claude workers cannot run under a Codex budget")
             return run_with_launcher(req, app, server.server_port, launchers[req["backend"]],
                                      timeout=req.get("timeout") or a.worker_timeout,
-                                     codex_executable=worker_cli)
+                                     codex_executable=worker_cli, **({"app_server":True} if a.codex_app_server else {}))
         eng = Engine(state, Path(a.repo).resolve(), run, max_workers=a.max_workers, max_turns=a.max_turns,
-                     worker_timeout=a.worker_timeout)
+                     worker_timeout=a.worker_timeout, managed_available=a.codex_app_server)
         app = Service(eng, get_owner(a.owner_file, True), secrets.token_urlsafe(32),
                       backends=("mock", *launchers), operator=secrets.token_urlsafe(24),
                       orchestrator=Orchestrator(state.with_suffix(state.suffix + ".plans"), eng), budget=budget,

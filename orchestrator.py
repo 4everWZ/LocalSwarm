@@ -779,7 +779,8 @@ class Orchestrator:
                 pin = {"review_worker": worker, "review_revision": revision}
             members[verifier] = self.engine.spawn(
                 verifier, "verifier", brief, [], backend, model, reasoning_effort=effort,
-                coordinator=coordinator, plan_id=row["plan_id"], timeout=timeout, **pin,
+                coordinator=coordinator, plan_id=row["plan_id"], timeout=timeout,
+                task_id=row["id"], plan_attempt=row["attempt"], **pin,
             )
         elif members[verifier]["base_revision"] != revision:
             raise ValueError("recovered verifier is not pinned to the reported revision")
@@ -832,6 +833,7 @@ class Orchestrator:
                         reasoning_effort=t.get("reasoning_effort"),
                         coordinator=self._budget(plan, row) if t["backend"] == "codex" else None,
                         plan_id=row["plan_id"], timeout=t.get("timeout"),
+                        task_id=row["id"], plan_attempt=row["attempt"],
                     )
                 self._change(row, status="implementing", blocked_from=None)
             return
