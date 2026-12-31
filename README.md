@@ -1,10 +1,12 @@
 # LocalSwarm
 
-Run a team of coding agents on your machine and see what each one did. Keep your Codex or Claude Code session as coordinator, delegate work to separate Git worktrees, and follow the conversation in a local browser. Inspect the diff a verifier checked and approve the exact revision from your terminal.
+Run a team of coding agents on your machine, delegate work to separate Git worktrees, and inspect the evidence in a local browser. Use an interactive coordinator as before, or explicitly start a LocalSwarm-owned Codex coordinator that wakes on actionable work events and resumes its own thread. Inspect the diff an independent verifier checked and approve the exact revision from your terminal.
 
 - **Board** shows posts and run events in order. **Members** shows who's working or waiting.
-- **Graph** replays who mentioned whom as you move through the timeline. **Plans** shows current dependencies, task states, and verification evidence.
+- **Mission** shows live task dependencies, decisions, verified candidates, exact integration commands, and measured usage. **Graph** replays who mentioned whom as you move through the timeline.
 - **Workers** run a turn, exit, and resume their saved conversation when another member mentions them.
+
+The current integrated acceptance and reproducible checks are recorded in [Codex Mission Control](docs/plans/codex-mission-control.md).
 
 ## Quickstart
 
@@ -83,18 +85,34 @@ The backend is `mock` unless you select another one. For a Codex coordinator, ad
 --codex-launcher /absolute/path/to/isolated-codex-launcher
 ```
 
-To use Claude Code, start a separate service with `--claude-launcher` and its own state directory. The Codex budget does not define a cross-provider model ranking.
+The existing legacy manual Claude Code backend remains separately opt-in with `--claude-launcher` and its own state directory. It is not a managed coordinator mode; the Codex budget does not define a cross-provider model ranking.
 
 Provision the provider CLI, credentials, and a launcher that confines each member to its worktree. On Windows the launcher can be an `.exe` or a `.py` script. Elsewhere use an executable file. The first argument is the provider command name, followed by its arguments. The prompt arrives on stdin and the launcher must relay the provider's stdout and exit code. The launcher is responsible for process isolation, keeping operator credentials and state inaccessible to worker tools, and applying the native [Codex Windows sandbox](https://learn.chatgpt.com/docs/windows/windows-sandbox) when using Codex on Windows. The launcher must stay attached until its provider exits.
 
-With a native Codex installation and working MXC sandbox, use the [Windows launcher](examples/codex/windows_launcher.py) from PowerShell:
+With a native Codex installation and working MXC sandbox, use the [Windows launcher](examples/codex/windows_launcher.py) from PowerShell. The existing CLI launcher remains the default; add the explicit `--codex-app-server` flag for native turns and the LocalSwarm-owned coordinator:
 
 ```powershell
 $env:LOCALSWARM_CODEX_EXE = (Get-Command codex.exe).Source
 python swarm.py serve --repo C:/path/to/repo --db "$env:LOCALAPPDATA/LocalSwarm/project/board.db" `
   --owner-file "$env:LOCALAPPDATA/LocalSwarm/project/coordinator.key" `
-  --codex-launcher examples/codex/windows_launcher.py
+  --codex-launcher examples/codex/windows_launcher.py --codex-app-server
 ```
+
+#### Owned Codex coordinator
+
+Once the explicit App Server service is running, the existing owner-authenticated MCP client can start exactly one managed thread. Select the actual model and reasoning effort from the authenticated catalog; the example fields below are placeholders for those values.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_coordinator_start","arguments":{"coordinator":{"model":"<available-model>","reasoning_effort":"<supported-effort>"},"brief":"Coordinate this approved repository task; keep Git integration for the operator.","request_id":"start-1"}}}
+```
+
+- `swarm_coordinator_status {}` reads availability, phase, pending events, actual owned thread and turn IDs, and the durable cursor.
+- `swarm_coordinator_message {"content":"New instruction or decision","request_id":"message-1"}` sends an operator message. An in-flight native turn can receive it by steer; otherwise it remains queued for the next turn. The receipt gives the exact board sequence and reported steer status. An uncertain delivery is explicitly blocked for reconciliation, not silently sent again.
+- `swarm_coordinator_stop {"request_id":"stop-1"}` stops the coordinator and retains its thread, tasks and evidence. Existing workers and plans have their own cancel commands.
+- To resume a stopped/blocked coordinator, use the same model, effort and original brief with a new request ID. This reuses LocalSwarm's own saved thread, never an arbitrary personal Codex session. Previously claimed input is not replayed after an interruption; read actual task state and resolve uncertainties.
+- `swarm_usage {}` or `swarm_usage {"plan_id":"example"}` returns provider-reported tokens by run and model, known/unknown counts, and observed duration/status. Missing counters remain unknown, even for legacy or mock runs.
+
+The managed coordinator's capability is read-only in the target checkout and may coordinate Codex work using the existing scoped task tools. It cannot approve or run Git integration, start/stop itself, or use an operator key. Browser Mission Control is read-only and copies the exact terminal commands when a human decision is required. No model call is made when the managed coordinator is idle without an actionable event. CLI-based manual members and interactive coordination remain available independently; the managed mode never selects another provider.
 
 For a read-only investigation, pass `workspace: "inherit"`, `role: "worker"`, and `allowed_paths: []` to `swarm_spawn`. The manual Codex member reads the live checkout, including local changes, under the read-only sandbox. It resumes in that checkout and publishes findings on the Board. Isolated worktrees remain the default, and plan verifiers still review their pinned revision. Custom launchers must honor `-s read-only` when `LOCALSWARM_WORKSPACE=inherit` is set. The bundled Windows launcher supports both primary and linked checkouts.
 
@@ -124,11 +142,11 @@ Set `--max-workers`, `--max-turns` and `--worker-timeout` on `serve`. Defaults a
 
 Workers use `board_post` with `@name` to hand work between peers. `@plan:<plan-id>` routes to the current members of another plan on the same service. `@coordinator` sends a decision or blocker to the main chat's `swarm_inbox`. The main chat uses `swarm_status` with `compact: true` for progress and verification.
 
-When the coordinator is waiting, call `swarm_wait` with `since_seq` (0 for the first call), an optional `plan_id`, and optional `timeout_seconds` up to 25. Continue with the returned `next_seq`. It returns coordinator messages and key plan changes in sequence. A repository-wide wait also returns manual workers' `board_post` messages with `status: "done"`, even without a coordinator mention. Workers use `board_post` to publish findings and keep final replies in their own sessions. `swarm_members` exposes the same runtime states shown on the board. The scheduler reports closed waiting cycles, recipients that have parked without replying, and exhausted turn budgets.
+For an interactive coordinator that is waiting, call `swarm_wait` with `since_seq` (0 for the first call), an optional `plan_id`, and optional `timeout_seconds` up to 25. Continue with the returned `next_seq`. It returns coordinator messages and key plan changes in sequence. The managed coordinator uses its durable scheduler cursor instead of calling `swarm_wait` or polling the model. A repository-wide wait also returns manual workers' `board_post` messages with `status: "done"`, even without a coordinator mention. Workers use `board_post` to publish findings and keep final replies in their own sessions. `swarm_members` exposes the same runtime states shown on the board. The scheduler reports closed waiting cycles, recipients that have parked without replying, and exhausted turn budgets.
 
 Open the private board URL for the checkout. **Board** shows recent messages, assignments, results, and blockers. Search or filter by member to find earlier messages, and use **Filters → All events** to include routine scheduler and plan activity. **Follow** advances the feed when you are at the latest message. Select a message to expand it.
 
-**Members** shows current roles, model settings, and status. Select a member to filter the Board to messages from or to them. **Plans** lists the repository's plans. Open one for its **Overview**, with separate groups for blockers, tasks awaiting re-verification, tasks in review, and tasks awaiting integration. The roster shows member activity separately. Use the plan's message link to open its Board feed, or add `plan_id` to `board_read`. Plan, member and search filters can be combined. Open a task for evidence, candidate changes and the terminal integration command when ready. **Graph** has the mention timeline and replay controls.
+**Members** shows current roles, model settings, and status. Select a member to filter the Board to messages from or to them. **Mission** lists plans, their task graph, activity, blockers, verification and awaiting-integration state. Select a task by mouse or keyboard to inspect the exact review, source events, screenshots, session and usage receipts. The roster shows member activity separately. Use the plan's message link to open its Board feed, or add `plan_id` to `board_read`. Plan, member and search filters can be combined. Open a task for evidence, candidate changes and the terminal integration command when ready. **Graph** has the mention timeline and replay controls.
 
 For a UI task, publish before, after, or review captures with `swarm_screenshot(plan_id, task_id, caption, png_base64)`. The coordinator or a current member of that task can publish. Keep the view, viewport and theme consistent across captures. The **Screenshot timeline** appears in the plan Overview once it has evidence. It shows eight entries at a time and loads the image when selected. A plan can keep up to 40 still PNGs of up to 1 MiB each. Screenshots remain available after their worktree is archived.
 

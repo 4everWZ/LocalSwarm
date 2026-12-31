@@ -28,7 +28,7 @@ def task(task_id, deps=()):
 
 class MissionControlAcceptance(unittest.TestCase):
     def test_actual_local_http_git_tasks_sse_and_terminal_boundary(self):
-        with tempfile.TemporaryDirectory(prefix="localswarm-mission-") as folder:
+        with tempfile.TemporaryDirectory(prefix="lsm-") as folder:
             root = Path(folder)
             repo = root / "repo"
             repo.mkdir()

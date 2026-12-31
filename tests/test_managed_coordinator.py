@@ -98,6 +98,7 @@ class ManagedCoordinatorTest(unittest.TestCase):
                                            "session_id":SESSION,"turn_id":"t1"})
                     steer_ack.set()
                     self.held.wait(5)
+                req["provider_event"]({"session_id":SESSION,"turn_id":f"t{len(calls)}","status":"completed"})
                 return {"session_id":SESSION,"turn_id":f"t{len(calls)}","status":"waiting",
                         "usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2,"total_tokens":12}}
             worktree = Path(req["repo_path"])
@@ -154,6 +155,9 @@ class ManagedCoordinatorTest(unittest.TestCase):
         self.assertEqual(usage["totals"]["cached_input_tokens"],0)
         self.assertIsNone(usage["totals"]["reasoning_output_tokens"])
         self.assertEqual(usage["measured_attempts"]["input_tokens"],2)
+        self.assertTrue(all(row["status"]=="waiting" and row["provider_status"]=="completed"
+                            for row in usage["attempts"] if row["actor"]=="coordinator"))
+        self.assertIsNone(next(row["provider_status"] for row in usage["attempts"] if row["actor"]=="fixture"))
         cursor = self.app.coordinator_status()["cursor"]
         self.close()
         self.open(runner)

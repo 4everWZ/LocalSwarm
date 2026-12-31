@@ -13,3 +13,5 @@ __pycache__/
 .env
 
 .worktree/
+tmp/
+.local/

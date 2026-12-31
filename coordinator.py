@@ -72,7 +72,11 @@ class TurnUsage:
              status if isinstance(status,str) else None,model if isinstance(model,str) else None,run_id))
 
     def finish(self, run_id, status, result=None):
-        self.capture(run_id, result)
+        # A runner's scheduling state ("waiting", "done", etc.) is not the
+        # provider's terminal status. Preserve the actual provider notification.
+        if isinstance(result,dict):
+            receipt={**result, "status":result.get("provider_status")}
+            self.capture(run_id, receipt)
         self.db.execute("UPDATE turn_usage SET status=?,finished=? WHERE run_id=? AND status='running'",
                         (status, time.time(), run_id))
 
